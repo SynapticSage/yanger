@@ -49,7 +49,7 @@ npm install
 node refresh.js \
   --browser-url http://127.0.0.1:9222 \
   --download-dir "$HOME/.yanger/takeout-downloads" \
-  --wait-minutes 20
+  --wait-minutes 120
 ```
 
 ### Flags
@@ -58,7 +58,7 @@ node refresh.js \
 | ------------------ | -------------------- | -------------------------------------------------------------- |
 | `--browser-url`    | `http://127.0.0.1:9222` | DevTools endpoint of your running Chrome.                   |
 | `--download-dir`   | `./takeout-downloads`   | Folder watched for the finished `.zip`.                     |
-| `--wait-minutes`   | `20`                 | How long to watch for the download (`0` = configure only).     |
+| `--wait-minutes`   | `120`                | How long to watch for the download (`0` = configure only).     |
 | `--configure-only` | off                  | Submit the export and exit; download/import later.             |
 | `--download-only`  | off                  | Submit nothing; open the export list and wait for the zip (`yanger sync --resume`). |
 
@@ -79,7 +79,7 @@ Other statuses: `configured`, `timeout`, `aborted`, `error`.
   `--configure-only` you can submit now and import later from the emailed link
   (click it in the same Chrome window so it lands in `--download-dir`).
 - **Brittle DOM.** Takeout is a Polymer app with obfuscated class names. The
-  "Deselect all" / "select YouTube" steps are best-effort and text-anchored; if
+  "Deselect all" / "select YouTube" / "untick videos" steps are best-effort and text-anchored; if
   Google changes the page they may no-op, in which case you finish those clicks
   by hand — the routine still waits for your *Create export* confirmation and
   handles the download.

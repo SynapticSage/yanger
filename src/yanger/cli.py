@@ -9,6 +9,7 @@ import sys
 import json
 import time
 import shutil
+import signal
 import logging
 import subprocess
 import urllib.request
@@ -586,6 +587,28 @@ def _latest_export_zips(downloads: Path) -> List[Path]:
     return _export_parts(max(zips, key=lambda p: p.stat().st_mtime))
 
 
+def _home_downloads_partials() -> List[Path]:
+    """Takeout downloads still in progress in ~/Downloads (Chrome's default folder)."""
+    folder = Path.home() / "Downloads"
+    return sorted(folder.glob("takeout-*.crdownload")) if folder.is_dir() else []
+
+
+def _home_downloads_export_zips() -> List[Path]:
+    """The newest takeout-*.zip in ~/Downloads plus its split siblings.
+
+    Once the sync routine exits, its download-dir override ends with it, so Chrome
+    saves a late export here instead. Only takeout-* names: this folder holds
+    unrelated zips. Fails closed while a takeout part is still downloading.
+    """
+    folder = Path.home() / "Downloads"
+    if not folder.is_dir() or _home_downloads_partials():
+        return []
+    zips = [p for p in folder.glob("takeout-*.zip") if p.is_file() and p.stat().st_size > 0]
+    if not zips:
+        return []
+    return _export_parts(max(zips, key=lambda p: p.stat().st_mtime))
+
+
 @cli.command()
 @click.option('--debug-port', default=9222, show_default=True,
               help='Chrome remote-debugging port to attach to.')
@@ -595,7 +618,7 @@ def _latest_export_zips(downloads: Path) -> List[Path]:
               help='Where Takeout zips land (default: ~/.yanger/takeout-downloads).')
 @click.option('--start-chrome/--no-start-chrome', default=True,
               help='Launch Chrome with the debug port if not already running.')
-@click.option('--wait-minutes', default=20, show_default=True,
+@click.option('--wait-minutes', default=120, show_default=True,
               help='How long to watch for the export download (0 = configure only).')
 @click.option('--merge/--replace', default=True,
               help='Merge with existing virtual playlists when importing.')
@@ -630,13 +653,15 @@ def sync(ctx, debug_port, profile_dir, download_dir, start_chrome,
 
     # 0. --resume: import an export already downloaded, before touching Chrome.
     if resume:
-        for partial in _partial_downloads(downloads):
+        for partial in _partial_downloads(downloads) + _home_downloads_partials():
             console.print(
                 f"[yellow]In progress or abandoned:[/yellow] {partial.name} "
-                f"— delete it if stale (it blocks import and the download wait)"
+                f"[dim](in {partial.parent})[/dim] — delete it if stale (it blocks "
+                f"import and the download wait)"
             )
-        zips = _latest_export_zips(downloads)
+        zips = _latest_export_zips(downloads) or _home_downloads_export_zips()
         if zips:
+            console.print(f"Finished export in {zips[0].parent}:")
             for z in zips:
                 saved = datetime.fromtimestamp(z.stat().st_mtime).strftime('%Y-%m-%d %H:%M')
                 console.print(f"  {z.name}  [dim](saved {saved})[/dim]")
@@ -647,7 +672,7 @@ def sync(ctx, debug_port, profile_dir, download_dir, start_chrome,
                 return
         if wait_minutes <= 0:
             if not zips:
-                console.print(f"\nNo finished export in {downloads}.")
+                console.print(f"\nNo finished export in {downloads} or ~/Downloads.")
             _print_finish_later(downloads)
             return
         console.print("Waiting for a new download instead of submitting an export.")
@@ -681,7 +706,14 @@ def sync(ctx, debug_port, profile_dir, download_dir, start_chrome,
     ]
     if resume:
         cmd.append("--download-only")
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+    # Ctrl+C reaches the routine too. Ignore it here while the routine runs, so
+    # it can report where it stopped (aborted vs. interrupted) instead of us
+    # dying without its result. (Node resets inherited signal dispositions.)
+    previous_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+    finally:
+        signal.signal(signal.SIGINT, previous_sigint)
     result = _last_json_line(proc.stdout)
     status = result.get("status") if result else None
 
@@ -708,8 +740,9 @@ def sync(ctx, debug_port, profile_dir, download_dir, start_chrome,
     elif status == "configured":
         console.print("\n[green]Export request submitted.[/green]")
         _print_finish_later(downloads)
-    elif status == "timeout":
-        console.print("\n[yellow]Stopped waiting — the export wasn't ready in time.[/yellow]")
+    elif status in ("timeout", "interrupted"):
+        why = "you pressed Ctrl+C" if status == "interrupted" else "the export wasn't ready in time"
+        console.print(f"\n[yellow]Stopped waiting — {why}.[/yellow]")
         _print_finish_later(downloads)
     elif status == "aborted":
         console.print("\n[yellow]Aborted.[/yellow]")

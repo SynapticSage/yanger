@@ -67,12 +67,18 @@ function prompt(question) {
     input: process.stdin,
     output: process.stderr,
   });
-  return new Promise((resolve) =>
+  return new Promise((resolve) => {
+    // The prompt puts the terminal in raw mode, so Ctrl+C arrives here as a
+    // key, not a signal; treat it as the 'q' abort.
+    rl.on("SIGINT", () => {
+      rl.close();
+      resolve("q");
+    });
     rl.question(question, (ans) => {
       rl.close();
       resolve(ans.trim());
-    }),
-  );
+    });
+  });
 }
 
 /**
@@ -131,19 +137,128 @@ function ensureYouTubeSelected(page) {
 }
 
 /**
+ * Untick the "videos" content type — the account's own uploads as actual video
+ * files (often GBs; yanger never reads them) — in YouTube's "All YouTube data
+ * included" dialog, then close it. "video metadata" (videos.csv, which yanger
+ * does use) is a separate, small type and stays ticked. Best-effort like the
+ * rest: returns a state string and the human verifies before submitting.
+ */
+async function excludeUploadedVideos(page) {
+  const opened = await clickByText(page, "All YouTube data included", {
+    exact: false,
+  });
+  if (!opened) return "no-button";
+  await sleep(1_200);
+  return page.evaluate(() => {
+    const dialog = [...document.querySelectorAll("[role='dialog']")].pop();
+    if (!dialog) return "no-dialog";
+    const label = [...dialog.querySelectorAll("*")].find(
+      (el) =>
+        el.children.length === 0 &&
+        (el.textContent || "").trim().toLowerCase() === "videos",
+    );
+    const isChecked = (cb) =>
+      cb.getAttribute("aria-checked") === "true" || cb.checked === true;
+    let state = "not-found";
+    for (let node = label, i = 0; node && i < 6; i++) {
+      const cb = node.querySelector("[role='checkbox'], input[type='checkbox']");
+      if (cb) {
+        if (!isChecked(cb)) {
+          state = "already-unticked";
+        } else {
+          cb.click();
+          // Verify the click took; a drifted DOM must not report success.
+          state = isChecked(cb) ? "click-had-no-effect" : "unticked";
+        }
+        break;
+      }
+      node = node.parentElement;
+    }
+    const ok = [...dialog.querySelectorAll("button,[role='button']")].find(
+      (b) => (b.textContent || "").trim().toLowerCase() === "ok",
+    );
+    if (!ok) return `${state}, no-ok-button (dialog left open)`;
+    ok.click();
+    return state;
+  });
+}
+
+/**
+ * Phase 1: best-effort pre-selection of a YouTube-only export without the
+ * uploaded-videos type. Safe to re-run: every step checks state first.
+ */
+async function preselect(page) {
+  log("Pre-selecting a YouTube-only export …");
+  const deselected = await clickByText(page, "Deselect all").catch(
+    () => false,
+  );
+  log(
+    deselected
+      ? "  ✓ Deselected all products"
+      : "  ! Could not find 'Deselect all' — do it manually in Chrome",
+  );
+  await sleep(800);
+
+  const ytState = await ensureYouTubeSelected(page).catch(() => "error");
+  log(
+    ytState === "selected" || ytState === "already-selected"
+      ? "  ✓ YouTube and YouTube Music selected"
+      : `  ! Could not auto-select YouTube (${ytState}) — tick it manually`,
+  );
+  await sleep(800);
+
+  const vidState = await excludeUploadedVideos(page).catch(() => "error");
+  log(
+    vidState === "unticked" || vidState === "already-unticked"
+      ? "  ✓ Excluded 'videos' (your uploaded video files)"
+      : `  ! Could not untick 'videos' (${vidState}) — do it manually (step 1)`,
+  );
+}
+
+/**
+ * If Takeout bounced us to Google sign-in, wait for the human to finish it,
+ * then reload Takeout. Without the reload, the pre-selection clicks run against
+ * the sign-in page (or a half-redirected one) and all no-op.
+ */
+async function waitForSignIn(page, startUrl) {
+  const onSignIn = () =>
+    new URL(page.url()).hostname.startsWith("accounts.google.");
+  if (!onSignIn()) return;
+  log("Google wants you to sign in — do that in the Chrome window.");
+  log("  (waiting; I'll continue automatically once you're signed in)");
+  while (onSignIn()) await sleep(2_000);
+  log("Signed in — reloading Takeout …");
+  await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  await sleep(2_500);
+}
+
+/**
  * Poll the download directory until a completed .zip appears (Chrome writes a
  * .crdownload partial first). Returns the newest matching zip path, or null on
  * timeout. Agnostic to HOW the download started — auto-click or the user
  * clicking the email link both land here.
+ *
+ * Takeout does not update an export's status live, so every 2 minutes the tab
+ * is reloaded to make its "Download" button appear — but never mid-download,
+ * nor while the user is on a Google sign-in page (it would wipe their typing).
  */
-async function waitForZip(dir, sinceMs, waitMinutes) {
+async function waitForZip(dir, sinceMs, waitMinutes, page) {
   const deadline = Date.now() + waitMinutes * 60_000;
   let lastNote = 0;
+  let lastReload = Date.now();
   while (Date.now() < deadline) {
     const entries = await fs.readdir(dir).catch(() => []);
     const downloading = entries.some(
       (e) => e.endsWith(".crdownload") || e.endsWith(".tmp"),
     );
+    if (!downloading && Date.now() - lastReload > 120_000) {
+      lastReload = Date.now();
+      if (!new URL(page.url()).hostname.startsWith("accounts.google.")) {
+        await page
+          .reload({ waitUntil: "domcontentloaded", timeout: 60_000 })
+          .catch((e) => log(`  ! Could not refresh the Takeout tab: ${e.message}`));
+      }
+    }
     if (!downloading) {
       const zips = [];
       for (const e of entries) {
@@ -158,7 +273,7 @@ async function waitForZip(dir, sinceMs, waitMinutes) {
         return path.join(dir, zips[0].name);
       }
     }
-    if (Date.now() - lastNote > 30_000) {
+    if (Date.now() - lastNote > 300_000) {
       const left = Math.ceil((deadline - Date.now()) / 60_000);
       log(
         downloading
@@ -178,7 +293,7 @@ async function main() {
   const downloadDir = path.resolve(
     args["download-dir"] || "./takeout-downloads",
   );
-  const waitMinutes = Number(args["wait-minutes"] ?? 20);
+  const waitMinutes = Number(args["wait-minutes"] ?? 120);
   const configureOnly = Boolean(args["configure-only"]) || waitMinutes <= 0;
   const downloadOnly = Boolean(args["download-only"]);
 
@@ -220,6 +335,7 @@ async function main() {
       timeout: 60_000,
     });
     await sleep(2_500);
+    await waitForSignIn(page, startUrl);
 
     if (downloadOnly) {
       log("Download-only mode: no new export is submitted.");
@@ -227,31 +343,34 @@ async function main() {
       log("click the 'Your Google data is ready' email link in THIS window.");
     } else {
       // --- Phase 1: best-effort configuration -------------------------------
-      log("Pre-selecting a YouTube-only export …");
-      const deselected = await clickByText(page, "Deselect all").catch(
-        () => false,
-      );
-      log(
-        deselected
-          ? "  ✓ Deselected all products"
-          : "  ! Could not find 'Deselect all' — do it manually in Chrome",
-      );
-      await sleep(800);
+      await preselect(page);
 
-      const ytState = await ensureYouTubeSelected(page).catch(() => "error");
-      log(
-        ytState === "selected" || ytState === "already-selected"
-          ? "  ✓ YouTube and YouTube Music selected"
-          : `  ! Could not auto-select YouTube (${ytState}) — tick it manually`,
-      );
+      // Takeout can make you sign in again mid-flow (e.g. re-auth before the
+      // export). That reload resets every selection, so when the tab comes
+      // back from accounts.google.* to Takeout, run the pre-selection again.
+      let leftForSignIn = false;
+      const onNav = (frame) => {
+        if (frame !== page.mainFrame()) return;
+        const host = new URL(frame.url()).hostname;
+        if (host.startsWith("accounts.google.")) {
+          leftForSignIn = true;
+        } else if (leftForSignIn && host === "takeout.google.com") {
+          leftForSignIn = false;
+          log("\nSign-in reloaded Takeout — re-applying the selections …");
+          sleep(2_500)
+            .then(() => preselect(page))
+            .then(() => log("Re-check the export in Chrome before 'Create export'."))
+            .catch((e) => log(`  ! Re-applying failed: ${e.message} — do it manually`));
+        }
+      };
+      page.on("framenavigated", onNav);
 
-      // The deeper choices (limit to history + playlists; set history format to
-      // JSON to preserve watched-at timestamps) live in nested Polymer dialogs
-      // that are too brittle to click blind. Guide the human instead.
+      // The history format (JSON keeps watched-at timestamps) lives in a nested
+      // Polymer dialog that is too brittle to click blind. Guide the human.
       log("");
       log("In the Chrome window, finish configuring the export:");
-      log("  1. (optional) 'All YouTube data included' → keep only 'history'");
-      log("     and 'playlists' to keep the export small.");
+      log("  1. CHECK 'All YouTube data included' → 'videos' is UNticked, or the");
+      log("     export carries every video you uploaded (often GBs).");
       log("  2. (recommended) 'Multiple formats' → set History to JSON so");
       log("     watched-at timestamps survive (default HTML drops them).");
       log("  3. Click 'Next step', then 'Create export'.");
@@ -260,6 +379,7 @@ async function main() {
       await prompt(
         "When you have clicked 'Create export' (or to abort, type 'q'), press Enter… ",
       ).then((ans) => {
+        page.off("framenavigated", onNav);
         if (ans.toLowerCase() === "q") {
           emit({ status: "aborted" });
           process.exit(0);
@@ -283,8 +403,17 @@ async function main() {
       "Tip: when Google emails the link, click it in THIS Chrome window — the",
     );
     log("download will land in the watched folder and import automatically.");
+    log("(The Takeout tab refreshes every 2 min; Ctrl+C stops waiting.)");
 
-    const zipPath = await waitForZip(downloadDir, since, waitMinutes);
+    // The export exists by now, so Ctrl+C means "finish later", not "abort".
+    process.on("SIGINT", () => {
+      log("\nStopped waiting (Ctrl+C).");
+      emit({ status: "interrupted" });
+      browser.disconnect();
+      process.exit(0);
+    });
+
+    const zipPath = await waitForZip(downloadDir, since, waitMinutes, page);
     if (zipPath) {
       log(`✓ Got export: ${zipPath}`);
       emit({ status: "downloaded", zipPath });
