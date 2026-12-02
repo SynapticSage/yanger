@@ -6,6 +6,7 @@ Provides persistent caching of playlist and video data using SQLite.
 
 import hashlib
 import os
+import re
 import sqlite3
 import json
 import time
@@ -1599,8 +1600,9 @@ class PersistentCache:
         title / channel come from the most stable source first (latest watch event, then
         imported playlists, then the 7-day playlist cache without its 'Untitled' /
         'Unknown' placeholders), so a line does not change when a playlist cache expires.
-        Counts: {'rows', 'no_json': SUCCESS rows without JSON (left out, cannot be
-        rebuilt), 'bad_json': listed rows whose JSON is not a transcript (not searchable)}.
+        Counts: {'rows', 'no_json': SUCCESS rows without JSON, NULL or '' (left out: export
+        writes no <id>.json for them, so they cannot be rebuilt), 'bad_json': listed rows
+        whose JSON is not a transcript (not searchable)}.
         """
         counts = {'rows': 0, 'no_json': 0, 'bad_json': 0}
         with self._connect() as conn:
@@ -1610,8 +1612,8 @@ class PersistentCache:
                     "ORDER BY video_id, watched_at"):
                 watched.setdefault(video_id, []).append(watched_at)
             counts['no_json'] = conn.execute(
-                "SELECT COUNT(*) FROM video_transcripts "
-                "WHERE fetch_status = 'SUCCESS' AND transcript_json IS NULL").fetchone()[0]
+                "SELECT COUNT(*) FROM video_transcripts WHERE fetch_status = 'SUCCESS' "
+                "AND NULLIF(transcript_json, '') IS NULL").fetchone()[0]
             cursor = conn.execute("""
                 SELECT t.video_id,
                        COALESCE(
@@ -1641,7 +1643,7 @@ class PersistentCache:
                             ORDER BY v.playlist_item_id LIMIT 1)) AS channel,
                        t.transcript_json, t.language, t.auto_generated, t.fetched_at
                 FROM video_transcripts t
-                WHERE t.fetch_status = 'SUCCESS' AND t.transcript_json IS NOT NULL
+                WHERE t.fetch_status = 'SUCCESS' AND NULLIF(t.transcript_json, '') IS NOT NULL
                 ORDER BY t.video_id
             """)
             rows = []
@@ -1667,21 +1669,27 @@ class PersistentCache:
         return rows, counts
 
     # Import outcomes that mean the data set was not fully rebuilt (the CLI exits 1).
-    IMPORT_ERROR_KINDS = ('conflict', 'missing_file', 'hash_mismatch', 'bad_manifest_line')
+    IMPORT_ERROR_KINDS = ('conflict', 'missing_file', 'hash_mismatch', 'bad_encoding',
+                          'bad_manifest_line', 'unlisted')
+    # A manifest video_id is used as a file name: no path separators or dots.
+    _MANIFEST_VIDEO_ID = re.compile(r'[A-Za-z0-9_-]+')
 
     def import_transcripts(self, data_dir: Path, overwrite: bool = False
                            ) -> Tuple[Dict[str, int], List[Tuple[str, str]]]:
         """Rebuild transcript rows from data_dir/manifest.jsonl + data_dir/transcripts/<id>.json.
 
-        Per manifest row: the file must exist ('missing_file') and match the row's sha256
-        ('hash_mismatch'). An identical existing row is 'unchanged'. A differing SUCCESS or
-        a NOT_AVAILABLE row is a 'conflict' and stays untouched unless overwrite
+        Per manifest row: the file must exist ('missing_file'), match the row's sha256
+        ('hash_mismatch') and be UTF-8 ('bad_encoding'). An existing SUCCESS row with the
+        same JSON, language, auto_generated, fetched_at and text is 'unchanged'. A differing
+        SUCCESS or a NOT_AVAILABLE row is a 'conflict' and stays untouched unless overwrite
         ('overwritten'); no row, or a transient one should_refetch() would replace
         (ERROR / IP_BLOCKED), is 'imported'. The row and its full-text index are written in
         one transaction. A JSON that is not a transcript is still imported as it was (its
-        hash matched), with FTS error 'bad_json', and counted. A line that does not parse or
-        lacks a key is 'bad_manifest_line'; a transcripts/*.json the manifest does not list
-        is 'unlisted'. Valid rows are imported whatever else fails.
+        hash matched), with FTS error 'bad_json' and its text from <id>.txt when export
+        wrote one (not hash-checked), and counted. A line that does not parse, lacks a key,
+        has a wrong-typed field or a video_id that is not [A-Za-z0-9_-]+ is
+        'bad_manifest_line'; a transcripts/*.json the manifest does not list is 'unlisted'.
+        Valid rows are imported whatever else fails.
         Returns ({kind: count} for every kind, [(video_id or 'line N', kind)] per problem).
         Raises FileNotFoundError when the manifest is absent.
         """
@@ -1690,8 +1698,8 @@ class PersistentCache:
         data_dir = Path(data_dir)
         lines = (data_dir / 'manifest.jsonl').read_text(encoding='utf-8').splitlines()
         counts = {k: 0 for k in ('imported', 'overwritten', 'unchanged', 'conflict',
-                                 'missing_file', 'hash_mismatch', 'bad_json',
-                                 'bad_manifest_line', 'unlisted')}
+                                 'missing_file', 'hash_mismatch', 'bad_encoding',
+                                 'bad_json', 'bad_manifest_line', 'unlisted')}
         problems: List[Tuple[str, str]] = []
         listed = set()
 
@@ -1705,11 +1713,16 @@ class PersistentCache:
                     row = json.loads(line)
                     vid = row['video_id']
                     expected = (row['transcript_sha256'], row['language'],
-                                bool(row['auto_generated']), row['fetched_at'])
+                                row['auto_generated'], row['fetched_at'])
+                    sha256, language, auto_generated, fetched_at = expected
+                    if not (isinstance(vid, str) and self._MANIFEST_VIDEO_ID.fullmatch(vid)
+                            and isinstance(sha256, str) and isinstance(auto_generated, bool)
+                            and all(v is None or isinstance(v, str)
+                                    for v in (language, fetched_at))):
+                        raise ValueError("wrong-typed field or video_id")
                 except (ValueError, KeyError, TypeError):
                     problem(f"line {line_no}", 'bad_manifest_line')
                     continue
-                sha256, language, auto_generated, fetched_at = expected
                 listed.add(vid)
                 path = data_dir / 'transcripts' / f'{vid}.json'
                 if not path.is_file():
@@ -1719,19 +1732,30 @@ class PersistentCache:
                 if hashlib.sha256(body).hexdigest() != sha256:
                     problem(vid, 'hash_mismatch')
                     continue
-                transcript_json = body.decode('utf-8')
                 try:
-                    segments = _segments_from_json(transcript_json)
-                    error = None
-                except (ValueError, KeyError, TypeError):
-                    segments, error = [], 'bad_json'
+                    transcript_json = body.decode('utf-8')
+                    try:
+                        segments = _segments_from_json(transcript_json)
+                        error = None
+                        plain = '\n'.join(t for _, t in segments)
+                    except (ValueError, KeyError, TypeError):
+                        segments, error = [], 'bad_json'
+                        txt = path.with_suffix('.txt')   # export's copy of the row's text
+                        plain = txt.read_text(encoding='utf-8') if txt.is_file() else None
+                except UnicodeDecodeError:
+                    problem(vid, 'bad_encoding')
+                    continue
 
                 conn.execute("BEGIN IMMEDIATE")
                 old = conn.execute(
-                    "SELECT fetch_status, transcript_json, language, auto_generated "
-                    "FROM video_transcripts WHERE video_id = ?", (vid,)).fetchone()
-                if old is not None and old[0] == 'SUCCESS' and (old[1], old[2], bool(old[3])) \
-                        == (transcript_json, language, auto_generated):
+                    "SELECT fetch_status, transcript_json, language, auto_generated, "
+                    "fetched_at, transcript_text FROM video_transcripts WHERE video_id = ?",
+                    (vid,)).fetchone()
+                old_text = (None if old is None or old[5] is None
+                            else TranscriptFetcher.decompress_transcript(old[5]))
+                if old is not None and old[0] == 'SUCCESS' \
+                        and (old[1], old[2], bool(old[3]), old[4], old_text) \
+                        == (transcript_json, language, auto_generated, fetched_at, plain):
                     conn.rollback()
                     counts['unchanged'] += 1
                     continue
@@ -1740,8 +1764,7 @@ class PersistentCache:
                     conn.rollback()
                     problem(vid, 'conflict')
                     continue
-                text = None if error else TranscriptFetcher.compress_transcript(
-                    '\n'.join(t for _, t in segments))
+                text = None if plain is None else TranscriptFetcher.compress_transcript(plain)
                 conn.execute("""
                     INSERT OR REPLACE INTO video_transcripts
                     (video_id, transcript_text, transcript_json, language,

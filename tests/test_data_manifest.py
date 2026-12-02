@@ -196,17 +196,25 @@ def test_export_new_fails_loudly_on_stale_file_and_leaves_it(source, tmp_path, c
     assert hashlib.sha256(stale.read_bytes()).hexdigest() == _manifest(data_dir)[0]["transcript_sha256"]
 
 
-def test_export_new_warns_on_legacy_rows_and_unlisted_files(source, tmp_path, capsys):
+def test_export_new_warns_on_legacy_rows(source, tmp_path, capsys):
     _raw(source, VID_X, None)
     _raw(source, VID_E, '{"not": "a transcript"}')
     data_dir = tmp_path / "data"
-    (data_dir / "transcripts").mkdir(parents=True)
-    (data_dir / "transcripts" / "strayvid000.json").write_text("{}", encoding="utf-8")
 
     assert _export(source, data_dir) == 0            # warnings, not failures
     err = capsys.readouterr().err
     assert "1 no_json" in err and "1 bad_json" in err
+
+
+def test_export_new_fails_on_stray_unlisted_file(source, tmp_path, capsys):
+    data_dir = tmp_path / "data"
+    (data_dir / "transcripts").mkdir(parents=True)
+    (data_dir / "transcripts" / "strayvid000.json").write_text("{}", encoding="utf-8")
+
+    assert _export(source, data_dir) == 1
+    err = capsys.readouterr().err
     assert "unlisted strayvid000" in err and "1 unlisted" in err
+    assert not (data_dir / "manifest.jsonl").exists()
 
 
 # ----- import-transcripts -----------------------------------------------------------
@@ -348,3 +356,155 @@ def test_run_sh_keeps_hard_link_check_and_cache_commit():
     assert '[ data/cache.db -ef "$CACHE_DB" ]' in text
     assert "oxen add data .oxenignore" in text
     assert '"$CACHE_DB" "$REPO/data/transcripts" "$REPO/data/manifest.jsonl"' in text
+
+
+# ----- review fixes ------------------------------------------------------------------
+
+def _append_lines(data_dir, *rows):
+    path = data_dir / "manifest.jsonl"
+    path.write_text(path.read_text(encoding="utf-8")
+                    + "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def test_import_counts_wrong_typed_and_path_like_rows_as_bad_lines(source, tmp_path):
+    # Findings 0, 2, 8: a parseable line with a wrong-typed field, or a video_id that is
+    # not an id (a path), is a bad_manifest_line; it must neither abort the import nor
+    # read a file outside DATA_DIR/transcripts.
+    data_dir = tmp_path / "data"
+    assert _export(source, data_dir) == 0
+    good = _manifest(data_dir)[0]
+    outside = tmp_path / "outside.json"
+    outside.write_bytes((data_dir / "transcripts" / f"{good['video_id']}.json").read_bytes())
+    _append_lines(
+        data_dir,
+        dict(good, video_id=["x"]),
+        dict(good, video_id="../../outside"),
+        dict(good, video_id=str(outside.with_suffix(""))),
+        dict(good, video_id="mfvidT00008", fetched_at={"a": 1}),
+        dict(good, video_id="mfvidT00009", language=7),
+        dict(good, video_id="mfvidT00010", auto_generated="false"),
+        dict(good, video_id="mfvidT00011", transcript_sha256=None),
+    )
+    target = tmp_path / "target"
+
+    result = _import(target, data_dir)
+
+    assert result.exit_code == 1, result.output
+    assert "imported 2" in result.output and "bad_manifest_line 7" in result.output
+    ids = [r[0] for r in _sql(PersistentCache(cache_dir=target, auto_cleanup=False),
+                              "SELECT video_id FROM video_transcripts")]
+    assert sorted(ids) == [VID_A, VID_B]
+
+
+def test_import_counts_non_utf8_file_and_continues(source, tmp_path):
+    # Finding 1: a file whose hash matches but is not UTF-8 is counted, not a crash.
+    _store(source, VID_E, ["echo segment"])
+    data_dir = tmp_path / "data"
+    assert _export(source, data_dir) == 0
+    body = b"\xff\xfe not utf8"
+    (data_dir / "transcripts" / f"{VID_B}.json").write_bytes(body)
+    rows = _manifest(data_dir)
+    for r in rows:
+        if r["video_id"] == VID_B:
+            r["transcript_sha256"] = hashlib.sha256(body).hexdigest()
+    (data_dir / "manifest.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    target = tmp_path / "target"
+
+    result = _import(target, data_dir)
+
+    assert result.exit_code == 1, result.output
+    assert f"bad_encoding {VID_B}" in result.output and "imported 2" in result.output
+    rebuilt = PersistentCache(cache_dir=target, auto_cleanup=False)
+    assert rebuilt.get_transcript_status(VID_E) == "SUCCESS"      # the row after it landed
+
+
+def test_empty_json_success_row_is_no_json_not_a_missing_file(source, tmp_path):
+    # Findings 3, 10: transcript_json '' gets no <id>.json from export_transcript, so the
+    # manifest must not list it (or every nightly run fails with missing_file).
+    _raw(source, VID_E, "")
+    assert source.transcript_manifest_rows()[1]["no_json"] == 1
+    data_dir = tmp_path / "data"
+    assert _export(source, data_dir) == 0
+    assert _export(source, data_dir) == 0
+    assert VID_E not in [r["video_id"] for r in _manifest(data_dir)]
+
+
+def test_export_failure_keeps_previous_manifest(source, tmp_path, capsys):
+    # Finding 6: a run that fails its file check must not leave a manifest whose sha256
+    # contradicts the file on disk (a re-fetch changed the cache row after export).
+    data_dir = tmp_path / "data"
+    assert _export(source, data_dir) == 0
+    before = (data_dir / "manifest.jsonl").read_bytes()
+    _store(source, VID_A, ["a re-fetched transcript"])
+    _store(source, VID_E, ["a new transcript"])
+
+    assert _export(source, data_dir) == 1
+    assert f"stale_file {VID_A}" in capsys.readouterr().err
+    assert (data_dir / "manifest.jsonl").read_bytes() == before
+    assert not (data_dir / "manifest.jsonl.tmp").exists()
+    for r in _manifest(data_dir):
+        body = (data_dir / "transcripts" / f"{r['video_id']}.json").read_bytes()
+        assert hashlib.sha256(body).hexdigest() == r["transcript_sha256"]
+
+
+def test_export_fails_on_unlisted_file_and_keeps_manifest(source, tmp_path, capsys):
+    # Finding 7: a cache that lost rows (e.g. recreated) must not shrink the manifest.
+    data_dir = tmp_path / "data"
+    assert _export(source, data_dir) == 0
+    before = (data_dir / "manifest.jsonl").read_bytes()
+    _sql(source, "DELETE FROM video_transcripts WHERE video_id = ?", (VID_B,))
+
+    assert _export(source, data_dir) == 1
+    err = capsys.readouterr().err
+    assert f"unlisted {VID_B}" in err and "1 unlisted" in err
+    assert (data_dir / "manifest.jsonl").read_bytes() == before
+
+
+def test_import_unlisted_file_exits_1(source, tmp_path):
+    # Finding 7: an unlisted file means the data set was not fully rebuilt.
+    data_dir = tmp_path / "data"
+    assert _export(source, data_dir) == 0
+    (data_dir / "manifest.jsonl").write_text("", encoding="utf-8")
+
+    result = _import(tmp_path / "target", data_dir)
+
+    assert result.exit_code == 1, result.output
+    assert "imported 0" in result.output and "unlisted 2" in result.output
+
+
+def test_import_keeps_text_of_bad_json_row(cache, tmp_path):
+    # Finding 9: a legacy bad_json row with text keeps its text (from <id>.txt).
+    cache.cache_transcript(video_id=VID_E,
+                           transcript_text=TranscriptFetcher.compress_transcript("kept text"),
+                           transcript_json='{"not": "a transcript"}', language="en",
+                           auto_generated=True, fetch_status="SUCCESS")
+    data_dir = tmp_path / "data"
+    assert _export(cache, data_dir) == 0
+    target = tmp_path / "target"
+
+    assert _import(target, data_dir).exit_code == 0
+    rebuilt = PersistentCache(cache_dir=target, auto_cleanup=False)
+    text = rebuilt.get_transcript(VID_E)["transcript_text"]
+    assert text is not None and TranscriptFetcher.decompress_transcript(text) == "kept text"
+    assert "unchanged 1" in _import(target, data_dir).output
+
+
+def test_import_same_json_other_fetched_at_or_text_is_not_unchanged(source, tmp_path):
+    # Finding 9: the unchanged check compares fetched_at and transcript_text too.
+    data_dir = tmp_path / "data"
+    assert _export(source, data_dir) == 0
+    target_dir = tmp_path / "target"
+    assert _import(target_dir, data_dir).exit_code == 0
+    target = PersistentCache(cache_dir=target_dir, auto_cleanup=False)
+    _sql(target, "UPDATE video_transcripts SET fetched_at = '1999-01-01' WHERE video_id = ?",
+         (VID_A,))
+    _sql(target, "UPDATE video_transcripts SET transcript_text = NULL WHERE video_id = ?",
+         (VID_B,))
+
+    result = _import(target_dir, data_dir)
+
+    assert result.exit_code == 1
+    assert f"conflict {VID_A}" in result.output and f"conflict {VID_B}" in result.output
+    assert _import(target_dir, data_dir, "--overwrite").exit_code == 0
+    assert target.get_transcript(VID_A)["fetched_at"] == source.get_transcript(VID_A)["fetched_at"]

@@ -965,7 +965,8 @@ def import_transcripts(data_dir: Path, overwrite: bool):
     scripts/daily-transcripts/export_new.py, and writes each transcript plus its
     full-text index into the cache ($YANGER_CACHE_DIR or ~/.cache/yanger). A manifest
     source of null means the cache did not record whether the api or yt-dlp fetched it.
-    Exits 1 if any row conflicts or any file or manifest line is missing or damaged.
+    Exits 1 if any row conflicts, any file or manifest line is missing or damaged, or a
+    transcripts/*.json is not in the manifest; every valid row is still imported.
     """
     cache = PersistentCache(auto_cleanup=False)   # never expire playlists as a side effect
     try:
