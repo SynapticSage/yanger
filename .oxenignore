@@ -1,0 +1,5 @@
+# Oxen versions only the data yanger pulls from YouTube; git versions the code.
+# Ignore everything at the root except data/ (and this file).
+/*
+!/data/
+!/.oxenignore

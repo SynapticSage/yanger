@@ -830,11 +830,15 @@ class PersistentCache:
         """Get videos from a virtual playlist.
         
         Args:
-            playlist_id: Virtual playlist ID
-            
+            playlist_id: Virtual playlist ID, raw or as shown to users/tools
+                ("virtual_<id>", the TUI and MCP convention)
+
         Returns:
             List of video dictionaries
         """
+        # Callers mostly hold the displayed "virtual_<id>" form; rows store the raw id.
+        # Passing it through unstripped silently matched nothing (an empty playlist).
+        playlist_id = playlist_id.removeprefix("virtual_")
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.execute("""
@@ -1086,6 +1090,18 @@ class PersistentCache:
                 'auto_generated': bool(row['auto_generated']),
                 'fetch_status': row['fetch_status']
             }
+
+    def get_transcript_statuses(self, video_ids: List[str]) -> Dict[str, str]:
+        """fetch_status for each video that has a transcript row (absent = never fetched)."""
+        statuses: Dict[str, str] = {}
+        with self._connect() as conn:
+            for start in range(0, len(video_ids), 500):  # stay under SQLite's variable limit
+                chunk = video_ids[start:start + 500]
+                rows = conn.execute(
+                    f"SELECT video_id, fetch_status FROM video_transcripts "
+                    f"WHERE video_id IN ({','.join('?' * len(chunk))})", chunk)
+                statuses.update(dict(rows.fetchall()))
+        return statuses
 
     def cache_transcript(self, video_id: str, transcript_text: Optional[bytes],
                         transcript_json: Optional[str], language: Optional[str],
