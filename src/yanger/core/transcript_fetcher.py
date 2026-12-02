@@ -208,8 +208,10 @@ class TranscriptFetcher:
             error_name = type(e).__name__
             error_str = str(e).lower()
 
-            # IP blocking detection (RequestBlocked, IpBlocked)
-            if error_name in ['RequestBlocked', 'IpBlocked'] or 'blocking requests' in error_str:
+            # IP blocking detection (RequestBlocked, IpBlocked, or an HTTP 429 rate limit,
+            # which the library raises as YouTubeRequestFailed)
+            if (error_name in ['RequestBlocked', 'IpBlocked'] or 'blocking requests' in error_str
+                    or 'too many requests' in error_str):
                 logger.warning(f"YouTube is blocking requests for video {video_id}. Consider using a proxy.")
                 return None, 'IP_BLOCKED'
 
@@ -230,7 +232,9 @@ class TranscriptFetcher:
             else:
                 error_msg = f"Error fetching transcript for {video_id}: {error_name}: {str(e)}"
                 logger.error(error_msg)
-                return None, f'ERROR: {str(e)}'
+                # The library's str(e) wraps its one-line `cause` in a paragraph of
+                # boilerplate; the status carries the cause (full text is logged above).
+                return None, f'ERROR: {getattr(e, "cause", "") or str(e)}'
 
     @staticmethod
     def compress_transcript(text: str) -> bytes:

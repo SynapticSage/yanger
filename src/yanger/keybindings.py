@@ -340,7 +340,7 @@ class KeybindingRegistry:
 
         self.register_command(
             "transcript",
-            "Run your configured transcript command on the current video",
+            "Run your transcript command on the current video (built-in fetch if none is set)",
             ":transcript",
             [
                 ":transcript",

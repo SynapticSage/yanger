@@ -24,6 +24,7 @@ def _fake_app(cache):
     """Minimal stand-in exposing just what the failure path of the method reads."""
     return SimpleNamespace(
         settings=SimpleNamespace(transcripts=SimpleNamespace(languages=["en"])),
+        _new_transcript_fetcher=lambda: tf.TranscriptFetcher(preferred_languages=["en"]),
         _cache=cache,
         current_video=None,          # skips the success-branch UI refresh
         status_bar=None,

@@ -211,16 +211,7 @@ class YangerMCPServer:
             self._settings = settings
 
             # Convert config ProxySettings to core ProxySettings
-            proxy_cfg = settings.transcripts.proxy
-            self._proxy_settings = CoreProxySettings(
-                enabled=proxy_cfg.enabled,
-                type=proxy_cfg.type,
-                http_url=proxy_cfg.http_url,
-                https_url=proxy_cfg.https_url,
-                webshare_username=proxy_cfg.webshare_username,
-                webshare_password=proxy_cfg.webshare_password,
-                webshare_locations=proxy_cfg.webshare_locations,
-            )
+            self._proxy_settings = CoreProxySettings.from_config(settings.transcripts.proxy)
 
             if self._proxy_settings.enabled:
                 logger.info(f"Proxy enabled: {self._proxy_settings.get_display_info()}")

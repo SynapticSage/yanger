@@ -250,6 +250,39 @@ async def test_transcript_mismatch_warns_only_on_run_transcript(caplog):
     assert app.ran[-1][0].template == "mine {url}"
 
 
+
+# ----- `:transcript` with nothing configured falls back to the built-in fetch ----
+
+def _transcript_app(transcript_command="", override=None):
+    app = _fake_app(transcript_command=transcript_command, override=override)
+    app.current_video = SimpleNamespace(id="dQw4w9WgXcQ", title="t")
+    app.fetched = []
+    async def _fetch():
+        app.fetched.append(app.current_video.id)
+    app.fetch_transcript_for_current_video = _fetch
+    app.suspend = contextlib.nullcontext
+    app.refresh = lambda: None
+    return app
+
+
+async def test_transcript_unset_uses_builtin_fetch_and_says_so(monkeypatch):
+    ran = []
+    monkeypatch.setattr(appmod, "run_transcript_command", lambda cmd: ran.append(cmd) or 0)
+    app = _transcript_app()
+    await YouTubeRangerApp.run_transcript_for_current_video(app)
+    assert app.fetched == ["dQw4w9WgXcQ"] and ran == []
+    msg, error = app.notes[0]
+    assert "built-in fetch" in msg and ":set transcript_command" in msg and error is False
+
+
+async def test_transcript_configured_runs_it_not_builtin(monkeypatch):
+    ran = []
+    monkeypatch.setattr(appmod, "run_transcript_command", lambda cmd: ran.append(cmd) or 0)
+    app = _transcript_app(transcript_command="echo {id}")
+    await YouTubeRangerApp.run_transcript_for_current_video(app)
+    assert app.fetched == [] and ran == ["echo dQw4w9WgXcQ"]
+    assert app.notes[-1] == ("Transcript command finished", False)
+
 # ----- H.9: `:set commands.<name> <template>` -----------------------------------
 
 def _set_app(tmp_path, commands=None):

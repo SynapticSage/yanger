@@ -245,6 +245,25 @@ class TestTranscriptFetcherWithMockAPI:
         assert 'Network error' in status
 
 
+    def test_http_429_is_ip_blocked_not_a_generic_error(self):
+        """A 429 arrives as YouTubeRequestFailed, whose message is a paragraph of
+        boilerplate; it is a rate limit, so it must read as IP_BLOCKED (retryable)."""
+        from requests import HTTPError
+        from youtube_transcript_api._errors import YouTubeRequestFailed
+        mock_api = MagicMock()
+        mock_api.list.side_effect = YouTubeRequestFailed(
+            "vid", HTTPError("429 Client Error: Too Many Requests for url: https://x?signature=429"))
+        result, status = self.setup_mock_fetcher(mock_api).fetch_transcript("vid")
+        assert (result, status) == (None, "IP_BLOCKED")
+
+    def test_library_error_status_is_its_cause_not_the_boilerplate(self):
+        from requests import HTTPError
+        from youtube_transcript_api._errors import YouTubeRequestFailed
+        mock_api = MagicMock()
+        mock_api.list.side_effect = YouTubeRequestFailed("vid", HTTPError("500 Server Error"))
+        _, status = self.setup_mock_fetcher(mock_api).fetch_transcript("vid")
+        assert status == "ERROR: Request to YouTube failed: 500 Server Error"
+
 class TestTranscriptData:
     """Test TranscriptData dataclass."""
 

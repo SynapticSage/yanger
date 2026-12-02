@@ -180,7 +180,8 @@ transcripts:
 
 `:transcript` runs a shell command of your choosing against the currently
 selected video, so you can pipe it into a summarizer, downloader, or an LLM. The
-command runs in a suspended terminal, so streaming tools render live.
+command runs in a suspended terminal, so streaming tools render live. With no
+command set, `:transcript` does the built-in fetch instead (the same as `gt`).
 
 Set it any of these ways (highest precedence first):
 
@@ -255,8 +256,9 @@ Fetch and display video transcripts with automatic caching.
 - Press `gt` to fetch transcript for current video
 - Press `gT` to toggle auto-fetch mode
 
-> Note: `:transcript` (command mode) is separate — it runs your configured
-> external command on the current video (see [Transcript command](#transcript-command)).
+> Note: `:transcript` (command mode) runs your configured external command on the
+> current video (see [Transcript command](#transcript-command)), or does the same
+> fetch as `gt` when none is set.
 
 **View Transcripts**:
 - Automatically displayed at bottom of preview pane

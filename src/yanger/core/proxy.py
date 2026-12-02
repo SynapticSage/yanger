@@ -46,6 +46,19 @@ class ProxySettings:
     webshare_password: str = ""
     webshare_locations: List[str] = field(default_factory=list)
 
+    @classmethod
+    def from_config(cls, cfg) -> "ProxySettings":
+        """Build from the config's `transcripts.proxy` section; env vars fill blanks."""
+        return cls(
+            enabled=cfg.enabled,
+            type=cfg.type,
+            http_url=cfg.http_url,
+            https_url=cfg.https_url,
+            webshare_username=cfg.webshare_username,
+            webshare_password=cfg.webshare_password,
+            webshare_locations=cfg.webshare_locations,
+        )
+
     def __post_init__(self):
         """Load from environment variables if not set."""
         # Generic proxy from env

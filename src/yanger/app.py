@@ -1094,11 +1094,20 @@ class YouTubeRangerApp(App):
         if self.command_input:
             self.command_input.show(":")
 
+    def _new_transcript_fetcher(self):
+        """A fetcher with the configured languages and proxy (`yanger proxy set`)."""
+        from .core.proxy import ProxySettings
+        from .core.transcript_fetcher import TranscriptFetcher
+        return TranscriptFetcher(
+            preferred_languages=self.settings.transcripts.languages,
+            proxy_settings=ProxySettings.from_config(self.settings.transcripts.proxy),
+        )
+
     async def _auto_fetch_transcript(self, video: Video) -> None:
         """Auto-fetch transcript in background (silent, no notifications)."""
         try:
-            from .core.transcript_fetcher import TranscriptFetcher, fetch_and_cache_transcript
-            fetcher = TranscriptFetcher(preferred_languages=self.settings.transcripts.languages)
+            from .core.transcript_fetcher import fetch_and_cache_transcript
+            fetcher = self._new_transcript_fetcher()
 
             # Fetch + apply the shared cache-write policy in one thread hop (I/O bound).
             # The service owns the format/compress/cache + terminal-vs-transient rule.
@@ -1128,8 +1137,8 @@ class YouTubeRangerApp(App):
         self.notify(f"Fetching transcript for: {self.current_video.title[:50]}...")
 
         # Use the shared fetch+cache service (owns compress/cache + terminal policy).
-        from .core.transcript_fetcher import TranscriptFetcher, fetch_and_cache_transcript
-        fetcher = TranscriptFetcher(preferred_languages=self.settings.transcripts.languages)
+        from .core.transcript_fetcher import fetch_and_cache_transcript
+        fetcher = self._new_transcript_fetcher()
 
         # Run in thread since it's I/O bound
         transcript_data, status = await asyncio.to_thread(
@@ -1147,6 +1156,14 @@ class YouTubeRangerApp(App):
         elif status == 'NOT_AVAILABLE':
             # Already cached by the service; just inform the user.
             self.notify("No transcript available for this video", severity="warning")
+        elif status == 'IP_BLOCKED':
+            self.notify(
+                "YouTube is rate-limiting caption requests from this IP (both the API and "
+                "yt-dlp were refused). Nothing was cached; try again later, from another "
+                "network, or through a proxy: yanger proxy set ...",
+                severity="error",
+            )
+            logger.error(f"Transcript fetch for {self.current_video.id}: IP_BLOCKED")
         else:
             # Error status - extract error message if present
             error_msg = "Error fetching transcript"
@@ -2167,7 +2184,7 @@ class YouTubeRangerApp(App):
             self.call_later(self.execute_bulkedit, dry_run=dry_run)
 
         elif cmd_name == "transcript":
-            # Run the user-configured external transcript command on current video
+            # Run the user-configured transcript command, else the built-in fetch
             self.call_later(self.run_transcript_for_current_video)
 
         elif cmd_name == "grep":
@@ -2198,6 +2215,7 @@ class YouTubeRangerApp(App):
         Resolves the command (`:set` > env > YAML), substitutes {url}/{id}, then
         runs it inside `with self.suspend():` so streaming tools (e.g. fabric)
         render directly in the terminal. Errors surface on the status bar.
+        With no command configured, falls back to the built-in fetch (`g t`).
         """
         if not self.current_video:
             self._notify_status("No video selected", error=True)
@@ -2208,10 +2226,10 @@ class YouTubeRangerApp(App):
         )
         if not template:
             self._notify_status(
-                'No transcript command configured. Set one with '
-                ':set transcript_command "yeet {url} | fabric -sp summarize"  (or .env)',
-                error=True,
+                'No transcript command set, so using the built-in fetch (g t). '
+                'Run your own with :set transcript_command "yeet {url} | fabric -sp summarize"'
             )
+            await self.fetch_transcript_for_current_video()
             return
 
         cmd = build_command(template, self.current_video)
