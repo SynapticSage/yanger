@@ -206,3 +206,25 @@ def test_run_command_capture_non_utf8_does_not_raise():
     # errors='replace' keeps binary tool output from crashing the decode.
     r = run_command_capture(r"printf '\xff\xfe'", timeout=10)
     assert r.returncode == 0
+
+
+def test_run_command_capture_does_not_inherit_parent_stdin():
+    # 2.6: under the MCP stdio server fd 0 IS the JSON-RPC stream; a stdin-reading command must
+    # get EOF, not consume protocol bytes. Simulate that by putting a pipe holding fake protocol
+    # bytes on fd 0 (pytest otherwise leaves /dev/null there, which would hide the bug).
+    import os
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b'{"jsonrpc":"2.0"}\n')
+    os.close(w_fd)
+    saved = os.dup(0)
+    try:
+        os.dup2(r_fd, 0)
+        r = run_command_capture("cat", timeout=10)
+        leftover = os.read(0, 1024)  # the protocol bytes must still be there for the server
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+        os.close(r_fd)
+    assert r.returncode == 0 and r.timed_out is False
+    assert r.stdout == ""
+    assert leftover == b'{"jsonrpc":"2.0"}\n'
