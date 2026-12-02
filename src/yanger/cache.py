@@ -106,13 +106,56 @@ def _migration_3_watch_events(conn) -> None:
     )
 
 
+def _migration_4_transcript_fts(conn) -> None:
+    """v4 (roadmap 4.4): full-text index of transcripts, one FTS5 row per caption segment.
+
+    transcript_fts holds each segment's text plus its video_id and start second (not
+    indexed), so a hit can link to the moment it was said. transcript_fts_state has one row
+    per indexed video: fetched_at is the video_transcripts.fetched_at the rows were built
+    from (a re-fetch changes it, which marks the video for re-indexing), and error is
+    'no_json' / 'bad_json' for a transcript that could not be indexed. DDL only: existing
+    transcripts are indexed by the first search (index_pending_transcripts).
+    """
+    conn.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING fts5("
+        "text, video_id UNINDEXED, start UNINDEXED, "
+        "tokenize='porter unicode61 remove_diacritics 2')"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS transcript_fts_state (
+            video_id TEXT PRIMARY KEY,
+            fetched_at TEXT,
+            segment_count INTEGER NOT NULL,
+            error TEXT,
+            indexed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+
+
 # Append new migrations here; never reorder or delete existing entries (user_version is a
 # durable index into this tuple).
 _MIGRATIONS = (
     _migration_1_virtual_video_metadata,
     _migration_2_quota_usage,
     _migration_3_watch_events,
+    _migration_4_transcript_fts,
 )
+
+
+def _segments_from_json(transcript_json: str) -> List[Tuple[float, str]]:
+    """(start, text) per segment of a cached transcript JSON (TranscriptData.to_dict).
+
+    Raises ValueError / KeyError / TypeError when the JSON is not that shape.
+    """
+    segments = []
+    for seg in json.loads(transcript_json)['segments']:
+        text = seg['text']
+        if not isinstance(text, str):
+            raise TypeError(f"segment text is {type(text).__name__}, not str")
+        segments.append((float(seg['start']), text))
+    return segments
 
 
 class PersistentCache:
@@ -1303,10 +1346,209 @@ class PersistentCache:
             count = cursor.fetchone()[0]
 
             conn.execute("DELETE FROM video_transcripts")
+            conn.execute("DELETE FROM transcript_fts")
+            conn.execute("DELETE FROM transcript_fts_state")
             conn.commit()
 
         logger.info(f"Cleared {count} cached transcripts")
         return count
+
+    # --- Transcript full-text search (roadmap 4.4) ---
+
+    @staticmethod
+    def _write_segment_index(conn, video_id: str, fetched_at: Optional[str],
+                             segments: List[Tuple[float, str]], error: Optional[str]) -> None:
+        """Replace one video's FTS rows and state row (the caller commits)."""
+        if conn.execute("SELECT 1 FROM transcript_fts_state WHERE video_id = ?",
+                        (video_id,)).fetchone():
+            # A full scan (video_id is not indexed in FTS5), so only when rows may exist:
+            # rows and state are written in one transaction, so no state row means no rows.
+            conn.execute("DELETE FROM transcript_fts WHERE video_id = ?", (video_id,))
+        conn.executemany(
+            "INSERT INTO transcript_fts (text, video_id, start) VALUES (?, ?, ?)",
+            [(text, video_id, start) for start, text in segments],
+        )
+        conn.execute("""
+            INSERT INTO transcript_fts_state (video_id, fetched_at, segment_count, error)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(video_id) DO UPDATE SET
+                fetched_at = excluded.fetched_at,
+                segment_count = excluded.segment_count,
+                error = excluded.error,
+                indexed_at = CURRENT_TIMESTAMP
+        """, (video_id, fetched_at, len(segments), error))
+
+    def index_transcript_segments(self, video_id: str,
+                                  segments: List[Tuple[float, str]]) -> int:
+        """Index a cached transcript's (start, text) segments; returns the segment count.
+
+        Replaces any earlier rows for the video, so a re-fetch never duplicates hits.
+        Call it after cache_transcript: the state row records that row's fetched_at.
+        """
+        segments = list(segments)
+        with self._connect() as conn:
+            row = conn.execute("SELECT fetched_at FROM video_transcripts WHERE video_id = ?",
+                               (video_id,)).fetchone()
+            self._write_segment_index(conn, video_id, row[0] if row else None, segments, None)
+            conn.commit()
+        return len(segments)
+
+    def index_pending_transcripts(self) -> Dict[str, int]:
+        """Index every SUCCESS transcript the FTS index does not reflect yet.
+
+        Pending means no state row (cached before v4, or the index write after the fetch
+        failed) or a state row from an older fetch (a re-fetch whose index write failed).
+        A transcript without JSON ('no_json') or with JSON of the wrong shape ('bad_json')
+        gets a state row carrying that error, so it is not retried on every search but is
+        counted by search_transcript_segments. Returns
+        {'indexed', 'segments', 'no_json', 'bad_json'} for this call.
+        """
+        counts = {'indexed': 0, 'segments': 0, 'no_json': 0, 'bad_json': 0}
+        with self._connect() as conn:
+            pending = conn.execute("""
+                SELECT t.video_id, t.fetched_at FROM video_transcripts t
+                LEFT JOIN transcript_fts_state s ON s.video_id = t.video_id
+                WHERE t.fetch_status = 'SUCCESS'
+                  AND (s.video_id IS NULL OR s.fetched_at IS NOT t.fetched_at)
+            """).fetchall()
+            for video_id, fetched_at in pending:
+                # One video's JSON at a time, and a commit per video: a first backfill of a
+                # large cache keeps memory flat and never holds the write lock for long.
+                (transcript_json,) = conn.execute(
+                    "SELECT transcript_json FROM video_transcripts WHERE video_id = ?",
+                    (video_id,)).fetchone()
+                segments: List[Tuple[float, str]] = []
+                error = None
+                if transcript_json is None:
+                    error = 'no_json'
+                else:
+                    try:
+                        segments = _segments_from_json(transcript_json)
+                    except (ValueError, KeyError, TypeError) as e:
+                        logger.debug(f"Transcript JSON of {video_id} not indexable: {e!r}")
+                        error = 'bad_json'
+                self._write_segment_index(conn, video_id, fetched_at, segments, error)
+                conn.commit()
+                if error:
+                    counts[error] += 1
+                else:
+                    counts['indexed'] += 1
+                    counts['segments'] += len(segments)
+        if counts['no_json'] or counts['bad_json']:
+            logger.warning(
+                f"Transcript index: {counts['no_json']} without JSON, {counts['bad_json']} "
+                f"with malformed JSON are not searchable ({counts['indexed']} indexed)")
+        return counts
+
+    # Most segment hits returned per video, so one dense video cannot fill every result.
+    SEARCH_HITS_PER_VIDEO = 3
+
+    def search_transcript_segments(self, query: str, playlist_id: Optional[str] = None,
+                                   limit: int = 10) -> Dict[str, Any]:
+        """Full-text search over cached transcripts, one hit per matching caption segment.
+
+        The query is matched as one FTS5 phrase (typed FTS syntax is inert), stemmed
+        ('running' matches 'run'). Words must match whole: a part of a word, or of an
+        unsegmented CJK run, does not match, and a phrase split across two segments is not
+        found. `limit` counts videos, ranked by their best bm25 segment; each returns up to
+        SEARCH_HITS_PER_VIDEO hits. playlist_id 'virtual_<id>' scopes to an imported
+        playlist, any other id to a cached YouTube playlist.
+
+        Indexes pending transcripts first. Returns {'hits': [{video_id, title, channel,
+        snippet, start, url, language}], 'video_count', 'indexed_now', 'errors': {kind: n}};
+        errors counts every SUCCESS transcript that is not searchable, on every call.
+        Raises ValueError on an empty query.
+        """
+        if not query.strip():
+            raise ValueError("Empty search query")
+        pending = self.index_pending_transcripts()
+        phrase = '"' + query.replace('"', '""') + '"'
+        params: List[Any] = [phrase]
+        scope = ""
+        if playlist_id is not None:
+            if playlist_id.startswith("virtual_"):
+                scope = ("AND f.video_id IN "
+                         "(SELECT video_id FROM virtual_videos WHERE playlist_id = ?)")
+                params.append(playlist_id.removeprefix("virtual_"))
+            else:
+                scope = "AND f.video_id IN (SELECT id FROM videos WHERE playlist_id = ?)"
+                params.append(playlist_id)
+        params += [limit, self.SEARCH_HITS_PER_VIDEO]
+
+        # Stale rows (the transcript is no longer SUCCESS) are filtered inside `matched`,
+        # before the LIMIT, so they never take a result slot.
+        sql = f"""
+            WITH matched AS (
+                SELECT f.video_id AS video_id, f.start AS start,
+                       snippet(transcript_fts, 0, '**', '**', '…', 16) AS snippet,
+                       bm25(transcript_fts) AS score
+                FROM transcript_fts f
+                JOIN video_transcripts t
+                  ON t.video_id = f.video_id AND t.fetch_status = 'SUCCESS'
+                WHERE transcript_fts MATCH ? {scope}
+            ),
+            ranked AS (
+                SELECT *,
+                       ROW_NUMBER() OVER (PARTITION BY video_id ORDER BY score, start) AS rn,
+                       MIN(score) OVER (PARTITION BY video_id) AS best
+                FROM matched
+            ),
+            top_videos AS (
+                SELECT video_id, best FROM ranked WHERE rn = 1
+                ORDER BY best, video_id LIMIT ?
+            )
+            SELECT r.video_id, r.start, r.snippet, t.language,
+                   COALESCE(
+                       (SELECT NULLIF(v.title, '') FROM videos v
+                        WHERE v.id = r.video_id AND NULLIF(v.title, '') IS NOT NULL LIMIT 1),
+                       (SELECT vv.title FROM virtual_videos vv
+                        WHERE vv.video_id = r.video_id AND NULLIF(vv.title, '') IS NOT NULL
+                        LIMIT 1),
+                       (SELECT w.title FROM watch_events w
+                        WHERE w.video_id = r.video_id AND NULLIF(w.title, '') IS NOT NULL
+                        ORDER BY w.watched_at DESC LIMIT 1)) AS title,
+                   COALESCE(
+                       (SELECT v.channel_title FROM videos v
+                        WHERE v.id = r.video_id AND NULLIF(v.channel_title, '') IS NOT NULL
+                        LIMIT 1),
+                       (SELECT vv.channel_title FROM virtual_videos vv
+                        WHERE vv.video_id = r.video_id
+                          AND NULLIF(vv.channel_title, '') IS NOT NULL LIMIT 1),
+                       (SELECT w.channel_title FROM watch_events w
+                        WHERE w.video_id = r.video_id
+                          AND NULLIF(w.channel_title, '') IS NOT NULL
+                        ORDER BY w.watched_at DESC LIMIT 1)) AS channel
+            FROM ranked r
+            JOIN top_videos tv ON tv.video_id = r.video_id
+            JOIN video_transcripts t ON t.video_id = r.video_id
+            WHERE r.rn <= ?
+            ORDER BY tv.best, r.video_id, r.rn
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            errors = dict(conn.execute("""
+                SELECT s.error, COUNT(*) FROM transcript_fts_state s
+                JOIN video_transcripts t
+                  ON t.video_id = s.video_id AND t.fetch_status = 'SUCCESS'
+                WHERE s.error IS NOT NULL
+                GROUP BY s.error
+            """).fetchall())
+
+        hits = [{
+            'video_id': video_id,
+            'title': title,
+            'channel': channel,
+            'snippet': snippet,
+            'start': start,
+            'url': f"https://youtu.be/{video_id}?t={int(start)}",
+            'language': language,
+        } for video_id, start, snippet, language, title, channel in rows]
+        return {
+            'hits': hits,
+            'video_count': len({h['video_id'] for h in hits}),
+            'indexed_now': pending['indexed'],
+            'errors': errors,
+        }
 
 
 # Keep the old PlaylistCache for backwards compatibility during migration

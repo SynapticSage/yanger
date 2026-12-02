@@ -349,6 +349,13 @@ class KeybindingRegistry:
         )
 
         self.register_command(
+            "grep",
+            "Search cached transcripts (full text, with timestamps)",
+            ":grep <text>",
+            [":grep gradient descent"]
+        )
+
+        self.register_command(
             "set",
             "Set and persist a config value (e.g. transcript_command)",
             ":set <key> <value>",
