@@ -31,6 +31,8 @@ class PrivacyStatus(Enum):
     PUBLIC = "public"
     PRIVATE = "private"
     UNLISTED = "unlisted"
+    # The API's value for playlist items whose video is deleted or private.
+    UNSPECIFIED = "privacyStatusUnspecified"
 
 
 @dataclass
