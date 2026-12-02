@@ -733,27 +733,25 @@ class TestTranscriptSearchTools:
 
     @pytest.mark.asyncio
     async def test_search_transcripts(self, mcp_server):
-        """Should search within transcript content."""
-        # Mock transcript cache
-        mcp_server.cache.get_transcript.return_value = {
-            "transcript_text": b'\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03',  # gzipped
-            "language": "en",
-            "fetch_status": "SUCCESS",
+        """Should pass the raw query to the cache's FTS search and shape its result."""
+        hit = {"video_id": "v1", "title": "T", "channel": "C", "snippet": "a **test**",
+               "start": 12.5, "url": "https://youtu.be/v1?t=12", "language": "en"}
+        mcp_server.cache.search_transcript_segments.return_value = {
+            "hits": [hit], "video_count": 1, "indexed_now": 0, "errors": {"bad_json": 2},
         }
 
-        with patch("yanger.mcp_server.TranscriptFetcher.decompress_transcript") as mock_decompress:
-            mock_decompress.return_value = "This is a test transcript with some content"
+        result = await mcp_server._search_transcripts({
+            "query": "Test",
+            "playlist_id": "PL_music",
+            "limit": 5,
+        })
 
-            # Use playlist_id to avoid _get_all_cached_transcript_ids database call
-            result = await mcp_server._search_transcripts({
-                "query": "test",
-                "playlist_id": "PL_music",
-                "limit": 5,
-            })
-
-        assert "results" in result
-        assert result["query"] == "test"
+        mcp_server.cache.search_transcript_segments.assert_called_once_with("Test", "PL_music", 5)
+        assert result["results"] == [hit]
+        assert result["count"] == 1 and result["video_count"] == 1
+        assert result["query"] == "Test"
         assert result["scope"] == "PL_music"
+        assert result["error_count"] == 2 and result["errors"] == {"bad_json": 2}
 
     @pytest.mark.asyncio
     async def test_batch_fetch_transcripts(self, mcp_server):

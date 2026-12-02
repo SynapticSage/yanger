@@ -402,12 +402,14 @@ def fetch_and_cache_transcript(fetcher: "TranscriptFetcher", cache, video_id: st
     already diverged (the §0 bug lived in one; mcp ``get_transcript`` never cached
     ``NOT_AVAILABLE`` at all → refetched forever). The write invariant is now single-sourced.
 
-    ``cache`` is INJECTED (any object with ``cache_transcript(...)``) so this lives in
+    ``cache`` is INJECTED (any object with ``cache_transcript(...)`` and
+    ``index_transcript_segments(...)``) so this lives in
     ``core`` without importing ``PersistentCache`` — keeping ``core`` a leaf and avoiding a
     cache⇄fetcher import cycle.
 
     Returns ``(TranscriptData | None, status)``:
-      - ``SUCCESS`` + data: transcript compressed/json/language cached; returns ``(data, 'SUCCESS')``.
+      - ``SUCCESS`` + data: transcript compressed/json/language cached, then its segments
+        written to the full-text index; returns ``(data, 'SUCCESS')``.
       - terminal (``NOT_AVAILABLE``): status cached with no body; returns ``(None, status)``.
       - transient (``IP_BLOCKED`` / ``ERROR...``): NOT cached (retryable); returns ``(None, status)``.
     """
@@ -424,6 +426,9 @@ def fetch_and_cache_transcript(fetcher: "TranscriptFetcher", cache, video_id: st
             auto_generated=data.auto_generated,
             fetch_status='SUCCESS',
         )
+        # Full-text index (roadmap 4.4), one row per segment. A failure here raises; the
+        # transcript is already cached, and the next search re-indexes it.
+        cache.index_transcript_segments(video_id, [(s.start, s.text) for s in data.segments])
         return data, status
 
     if status in TERMINAL_TRANSCRIPT_STATUSES:

@@ -6,6 +6,7 @@ Coordinates the overall application flow and UI components.
 
 import asyncio
 import inspect
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, List
@@ -120,6 +121,10 @@ def _key_token(event: events.Key) -> str:
     if char and len(char) == 1 and char.isprintable() and not char.isspace():
         return char
     return event.key
+
+
+# Videos listed by :grep (each up to SEARCH_HITS_PER_VIDEO hits), so its toast stays short.
+GREP_VIDEO_LIMIT = 5
 
 
 class YouTubeRangerApp(App):
@@ -2165,6 +2170,10 @@ class YouTubeRangerApp(App):
             # Run the user-configured external transcript command on current video
             self.call_later(self.run_transcript_for_current_video)
 
+        elif cmd_name == "grep":
+            # Full-text search of cached transcripts (roadmap 4.4)
+            self.call_later(self.grep_transcripts, " ".join(args))
+
         elif cmd_name == "run":
             # Run a named custom command on the current/marked videos (headline registry).
             self.call_later(self.handle_run_command, args)
@@ -2406,6 +2415,40 @@ class YouTubeRangerApp(App):
             self._notify_status(msg)
         else:
             self._notify_status(f"Unknown setting: {key}", error=True)
+
+    async def grep_transcripts(self, query: str) -> None:
+        """`:grep <text>`: search all cached transcripts and list the hits in one toast."""
+        if not query.strip():
+            self._notify_status("Usage: :grep <text>", error=True)
+            return
+        try:
+            found = await asyncio.to_thread(self._cache.search_transcript_segments,
+                                            query, None, GREP_VIDEO_LIMIT)
+        except (sqlite3.Error, ValueError) as e:  # ValueError: a query of only NULs
+            logger.error(f"Transcript search failed: {e}")
+            self._notify_status(f"Transcript search failed: {escape_markup(str(e))}",
+                                error=True)
+            return
+        # One toast line per hit: newlines inside a caption are flattened. Toasts parse
+        # markup, so every '[' in transcript text and titles is escaped: escape_markup
+        # skips tags that start with a capital, and Textual drops '[Music]'.
+        def literal(text: str) -> str:
+            return " ".join(text.split()).replace("[", "\\[")
+
+        lines = []
+        for hit in found["hits"]:
+            secs = int(hit["start"])
+            name = literal(hit["title"] or hit["video_id"])
+            lines.append(f"{secs // 60:02d}:{secs % 60:02d}  {name}: {literal(hit['snippet'])}")
+        summary = (f"{len(lines)} transcript hits in {found['video_count']} videos"
+                   if lines else "No transcript matches")
+        if found["errors"]:
+            kinds = ", ".join(f"{k}: {n}" for k, n in sorted(found["errors"].items()))
+            lines.append(f"{sum(found['errors'].values())} transcripts not searchable ({kinds})")
+        self.notify("\n".join([summary, *lines]), timeout=15,
+                    severity="warning" if found["errors"] else "information")
+        if self.status_bar:
+            self.status_bar.update_status(f"grep: {summary}", "")
 
     def _notify_status(self, message: str, error: bool = False) -> None:
         """Show a message on both the toast and the status bar."""

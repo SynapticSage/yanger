@@ -308,7 +308,15 @@ def takeout(ctx, paths, merge, verbose):
     
     # Process all takeout paths
     all_playlists = parser.process_multiple(list(paths))
-    
+
+    # unrecognized_row = watch links outside any record the parser knows (layout drift):
+    # History is not fully read, so the run fails after importing what it could.
+    history_unread = parser.history_skipped['unrecognized_row']
+    if parser.history_skipped:
+        color = 'red' if history_unread > 0 else 'yellow'
+        kinds = ", ".join(f"{k}={n}" for k, n in sorted(parser.history_skipped.items()))
+        console.print(f"[{color}]  History rows skipped: {kinds}[/{color}]")
+
     if not all_playlists:
         console.print("[red]No YouTube data found in the provided takeout files.[/red]")
         sys.exit(1)
@@ -391,7 +399,36 @@ def takeout(ctx, paths, merge, verbose):
                     
                     if verbose:
                         console.print(f"  ✓ {name}: {len(videos)} videos")
-                    
+
+                # Roadmap 4.1: every History watch is also a watch_events row, kept apart
+                # from the virtual playlist (--replace never deletes events).
+                if playlist.watches:
+                    # Dedupe key: watched-at truncated to seconds, so the HTML export
+                    # (seconds) and the JSON export (millis) store one row per watch.
+                    # ASSUMPTION, unchecked: Google truncates the JSON millis to get the
+                    # HTML seconds; if it rounds, an HTML import plus a JSON import of the
+                    # same history would duplicate about half of the events.
+                    stored = cache.add_watch_events([
+                        {
+                            'video_id': w.video_id,
+                            'watched_at': (w.added_at.replace(microsecond=0).isoformat()
+                                           if w.added_at else None),
+                            'title': w.title,
+                            'channel_title': w.channel,
+                            'channel_id': w.channel_id,
+                            'is_ad': w.is_ad,
+                        }
+                        for w in playlist.watches
+                    ])
+                    console.print(f"  Watch events: {stored['new']} new, "
+                                  f"{stored['existing']} already stored")
+                    if stored['duplicate_in_batch']:
+                        console.print(f"[yellow]  {stored['duplicate_in_batch']} repeated "
+                                      f"(same video, same second) merged into one event[/yellow]")
+                    if stored['no_watched_at']:
+                        console.print(f"[yellow]  {stored['no_watched_at']} watches without a "
+                                      f"parseable time (not stored as events)[/yellow]")
+
             except Exception as e:
                 console.print(f"  [red]✗ Failed to import {name}: {e}[/red]")
     
@@ -409,8 +446,8 @@ def takeout(ctx, paths, merge, verbose):
         console.print(f"  📌 Watch Later: {wl_count} videos")
     
     if 'History (Imported)' in all_playlists:
-        hist_count = len(all_playlists['History (Imported)'].videos)
-        console.print(f"  📜 History: {hist_count} videos")
+        hist = all_playlists['History (Imported)']
+        console.print(f"  📜 History: {len(hist.videos)} videos ({len(hist.watches)} watches)")
     
     console.print("\n[dim]Virtual playlists are now available in yanger.[/dim]")
     console.print("[dim]You can copy videos from these to your YouTube playlists.[/dim]")
@@ -418,6 +455,11 @@ def takeout(ctx, paths, merge, verbose):
     # Suggest running deduplication if needed
     if not merge:
         console.print("\n[dim]Tip: Run 'yanger dedupe-virtual' to remove any duplicate playlists.[/dim]")
+
+    if history_unread:
+        console.print(f"\n[red]Watch history only partly read: {history_unread} watch row(s) "
+                      f"in an unrecognized layout (unrecognized_row).[/red]")
+        sys.exit(1)
 
 
 # --- YouTube data sync (Puppeteer-assisted Takeout) -------------------------
@@ -908,6 +950,37 @@ def dedupe_virtual(dry_run, verbose):
         console.print(f"[red]Error: {e}[/red]")
         if verbose:
             console.print_exception()
+        sys.exit(1)
+
+
+@cli.command(name='import-transcripts')
+@click.argument('data_dir', type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option('--overwrite', is_flag=True,
+              help='Replace cache rows that differ from the files (a different transcript, '
+                   'or NOT_AVAILABLE).')
+def import_transcripts(data_dir: Path, overwrite: bool):
+    """Rebuild transcript rows in the cache from DATA_DIR (roadmap 4.10).
+
+    Reads DATA_DIR/manifest.jsonl and DATA_DIR/transcripts/<id>.json, as written by
+    scripts/daily-transcripts/export_new.py, and writes each transcript plus its
+    full-text index into the cache ($YANGER_CACHE_DIR or ~/.cache/yanger). A manifest
+    source of null means the cache did not record whether the api or yt-dlp fetched it.
+    Exits 1 if any row conflicts, any file or manifest line is missing or damaged, or a
+    transcripts/*.json is not in the manifest; every valid row is still imported.
+    """
+    cache = PersistentCache(auto_cleanup=False)   # never expire playlists as a side effect
+    try:
+        counts, problems = cache.import_transcripts(data_dir, overwrite=overwrite)
+    except FileNotFoundError as e:
+        click.echo(f"Error: no manifest.jsonl in {data_dir}: {e}")
+        sys.exit(1)
+    click.echo(f"{cache.db_path}: " + ", ".join(f"{k} {n}" for k, n in counts.items()))
+    for ref, kind in problems:
+        click.echo(f"  {kind} {ref}")
+    if counts['conflict']:
+        click.echo("Conflicting rows were left as they are; rerun with --overwrite to "
+                   "replace them with the files.")
+    if any(counts[k] for k in PersistentCache.IMPORT_ERROR_KINDS):
         sys.exit(1)
 
 

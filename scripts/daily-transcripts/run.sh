@@ -8,9 +8,12 @@
 #     next 15, newest watched first. This doubles as a test of a model using the MCP.
 #  2. This script checks the result itself (cache row counts), never trusting the
 #     model's report, and fails loudly (macOS notification + exit 1) on no progress.
-#  3. New transcripts are exported to data/transcripts/ and data/ is committed with
-#     Oxen (data/cache.db is a hard link to the live cache), then pushed if an Oxen
-#     remote is configured.
+#  3. New transcripts are exported to data/transcripts/, data/manifest.jsonl (one line
+#     per transcript: metadata, watched-at list, sha256; roadmap 4.10) is rewritten, and
+#     data/ is committed with Oxen (data/cache.db is a hard link to the live cache), then
+#     pushed if an Oxen remote is configured. The manifest is only rewritten on a run
+#     that adds transcripts (the early exits below skip it), so newly imported watch
+#     events reach it with the next fetch.
 #
 # Run by hand: scripts/daily-transcripts/run.sh   (BATCH=3 for a smaller run)
 set -euo pipefail
@@ -80,7 +83,7 @@ echo "verified: transcripts with a final status $before -> $after (+$added); $(r
 [ "$added" -gt 0 ] || fail "the agent run finished but no new transcripts were cached"
 
 "$REPO/.venv/bin/python" -I "$REPO/scripts/daily-transcripts/export_new.py" \
-    "$CACHE_DB" "$REPO/data/transcripts"
+    "$CACHE_DB" "$REPO/data/transcripts" "$REPO/data/manifest.jsonl"
 
 # Fold the WAL into cache.db so the committed file is complete on its own.
 sqlite3 "$CACHE_DB" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null

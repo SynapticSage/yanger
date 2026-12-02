@@ -1,9 +1,26 @@
-"""Export cached transcripts not yet in OUT_DIR as <video_id>.txt and <video_id>.json.
+"""Export cached transcripts not yet in OUT_DIR as <video_id>.txt and <video_id>.json,
+then write MANIFEST (data/manifest.jsonl, roadmap 4.10) describing every exported one.
 
-Usage: export_new.py CACHE_DB OUT_DIR
+Usage: export_new.py CACHE_DB OUT_DIR MANIFEST
 
-Exits 1 (naming each video) if any export fails, so run.sh never commits a silent gap.
+MANIFEST has one JSON line per SUCCESS transcript, sorted by video_id: video_id, title,
+channel, watched_at (watch times from the Takeout history, ads excluded), transcript_sha256
+(sha256 of OUT_DIR/<video_id>.json), language, auto_generated, fetched_at and source.
+source is null on every line: the cache does not record whether the api or yt-dlp fetched
+a transcript. `yanger import-transcripts <dir>` rebuilds cache rows from these files.
+
+Exits 1 (naming each video) without touching MANIFEST if any export fails, if an
+existing <video_id>.json no longer matches the cache ('stale_file': it is never rewritten
+here; delete it and rerun) or if an OUT_DIR/*.json has no SUCCESS row in the cache
+('unlisted': the cache lost it), so run.sh never commits a silent gap, a shrunken
+manifest or one that contradicts its files.
+Warns (stderr, exit 0) about legacy rows: SUCCESS rows without JSON ('no_json', left out
+of the manifest) and rows whose JSON is not a transcript ('bad_json', listed but not
+searchable).
 """
+import hashlib
+import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -11,7 +28,7 @@ from pathlib import Path
 from yanger.cache import PersistentCache
 
 
-def main(cache_db: Path, out_dir: Path) -> int:
+def main(cache_db: Path, out_dir: Path, manifest: Path) -> int:
     cache = PersistentCache(cache_dir=cache_db.parent, auto_cleanup=False)
     with sqlite3.connect(cache_db) as conn:
         done = [row[0] for row in conn.execute(
@@ -26,8 +43,45 @@ def main(cache_db: Path, out_dir: Path) -> int:
           f"({len(done)} cached in total)")
     for video_id, error in failed:
         print(f"  FAILED to export {video_id}: {error}", file=sys.stderr)
-    return 1 if failed else 0
+
+    # Check the files against the rows before writing them as the manifest.
+    rows, counts = cache.transcript_manifest_rows()
+    problems = []
+    for r in rows:
+        path = out_dir / f"{r['video_id']}.json"
+        if not path.is_file():
+            problems.append((r['video_id'], "missing_file"))
+        elif hashlib.sha256(path.read_bytes()).hexdigest() != r['transcript_sha256']:
+            problems.append((r['video_id'], "stale_file"))
+    listed = {r['video_id'] for r in rows}
+    problems += [(p.stem, "unlisted") for p in sorted(out_dir.glob("*.json"))
+                 if p.stem not in listed]
+    hints = {"missing_file": "",
+             "stale_file": " (delete each stale file and rerun to re-export it)",
+             "unlisted": " (the cache lost these rows: restore it, or delete the files "
+                         "to accept the loss)"}
+    for video_id, kind in problems:
+        print(f"  {kind} {video_id}", file=sys.stderr)
+    for kind, hint in hints.items():
+        n = sum(1 for _, k in problems if k == kind)
+        if n:
+            print(f"{n} {kind}: the cache does not match {out_dir}{hint}", file=sys.stderr)
+    warnings = {"no_json": counts['no_json'], "bad_json": counts['bad_json']}
+    if any(warnings.values()):
+        print("warning: " + ", ".join(f"{n} {k}" for k, n in warnings.items() if n),
+              file=sys.stderr)
+    if failed or problems:
+        print(f"manifest NOT written: {manifest} is left as it was", file=sys.stderr)
+        return 1
+
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = manifest.with_suffix(".jsonl.tmp")
+    tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+                   encoding="utf-8")
+    os.replace(tmp, manifest)
+    print(f"manifest: {len(rows)} rows -> {manifest}")
+    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(Path(sys.argv[1]), Path(sys.argv[2])))
+    sys.exit(main(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])))

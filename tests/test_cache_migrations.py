@@ -88,3 +88,50 @@ def test_update_virtual_video_metadata_works_without_adhoc_alter(tmp_path):
     finally:
         conn.close()
     assert row == ("New Title", "desc", "PT5M")
+
+
+# ----- Roadmap 4.1: migration v3 adds watch_events ---------------------------------
+
+def _tables(db_path):
+    conn = sqlite3.connect(db_path)
+    try:
+        return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        conn.close()
+
+
+def test_fresh_db_has_watch_events_at_v3(tmp_path):
+    cache = PersistentCache(cache_dir=tmp_path, auto_cleanup=False)
+    assert "watch_events" in _tables(cache.db_path)
+    assert _user_version(cache.db_path) == PersistentCache.SCHEMA_VERSION >= 3
+    assert {"video_id", "watched_at", "title", "channel_title", "channel_id", "is_ad",
+            "imported_at"} == _columns(cache.db_path, "watch_events")
+
+
+def test_v2_db_migrates_to_v3_and_rerun_is_noop(tmp_path):
+    db_path = tmp_path / "cache.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE virtual_playlists (id TEXT PRIMARY KEY);
+        CREATE TABLE virtual_videos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            playlist_id TEXT NOT NULL,
+            video_id TEXT NOT NULL,
+            title TEXT, channel_title TEXT, added_at TIMESTAMP, position INTEGER,
+            description TEXT, thumbnail_url TEXT, duration TEXT, metadata_fetched_at TIMESTAMP,
+            UNIQUE(playlist_id, video_id)
+        );
+        CREATE TABLE quota_usage (reset_key TEXT PRIMARY KEY, used INTEGER NOT NULL DEFAULT 0);
+        PRAGMA user_version = 2;
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    PersistentCache(cache_dir=tmp_path, auto_cleanup=False)
+    assert _user_version(db_path) == PersistentCache.SCHEMA_VERSION
+    assert "watch_events" in _tables(db_path)
+
+    PersistentCache(cache_dir=tmp_path, auto_cleanup=False)
+    assert _user_version(db_path) == PersistentCache.SCHEMA_VERSION

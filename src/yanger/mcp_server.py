@@ -605,8 +605,12 @@ class YangerMCPServer:
                 ),
                 Tool(
                     name="search_transcripts",
-                    description="Search within video transcripts for specific text. "
-                                "Finds videos where the spoken content matches your query.",
+                    description="Search cached video transcripts for spoken words. Returns "
+                                "ranked segment hits with timestamp links (title, channel, "
+                                "snippet, start seconds, youtu.be/<id>?t=<s> url); FTS5 phrase "
+                                "match, stemmed. Whole words only: no partial-word or CJK "
+                                "substring match, and a phrase spanning two caption lines is "
+                                "not found. error_count reports transcripts not searchable.",
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -620,7 +624,9 @@ class YangerMCPServer:
                             },
                             "limit": {
                                 "type": "integer",
-                                "description": "Maximum number of results",
+                                "description": "Maximum number of videos (each with up "
+                                               f"to {PersistentCache.SEARCH_HITS_PER_VIDEO} "
+                                               "segment hits)",
                                 "default": 10,
                             },
                         },
@@ -2384,87 +2390,36 @@ class YangerMCPServer:
         }, added
 
     async def _search_transcripts(self, args: dict[str, Any]) -> dict[str, Any]:
-        """Search within transcript content."""
-        query = args["query"].lower()
-        playlist_id = args.get("playlist_id")
-        limit = args.get("limit", 10)
+        """Full-text search of cached transcripts (FTS5, one hit per caption segment)."""
+        query = args["query"]
+        # Optional arguments: an empty playlist_id means all cached (as before 4.4), and a
+        # null limit the default. A bad limit is a ValueError from the cache, answered below.
+        playlist_id = args.get("playlist_id") or None
+        limit = args.get("limit")
+        if limit is None:
+            limit = 10
 
-        # Cache reads plus gzip decompression of each transcript — offload it all.
-        results = await asyncio.to_thread(
-            self._search_transcripts_blocking, query, playlist_id, limit
-        )
+        def _search() -> dict[str, Any]:
+            if not self.cache:
+                self.cache = PersistentCache()
+            return self.cache.search_transcript_segments(query, playlist_id, limit)
+
+        # SQLite reads, plus indexing any transcript not yet indexed: off the event loop.
+        try:
+            found = await asyncio.to_thread(_search)
+        except ValueError as e:  # empty query
+            return {"error": str(e)}
 
         return {
-            "results": results,
-            "count": len(results),
+            "results": found["hits"],
+            "count": len(found["hits"]),
+            "video_count": found["video_count"],
             "query": query,
             "scope": playlist_id or "all_cached",
+            "error_count": sum(found["errors"].values()),
+            "errors": found["errors"],
+            "indexed_now": found["indexed_now"],
         }
-
-    def _search_transcripts_blocking(self, query: str, playlist_id: Optional[str],
-                                     limit: int) -> List[dict[str, Any]]:
-        """Synchronous transcript search for _search_transcripts (worker thread)."""
-        # Initialize components if needed
-        if not self.cache:
-            self.cache = PersistentCache()
-
-        results = []
-
-        # Get list of videos to search
-        if playlist_id:
-            if playlist_id.startswith("virtual_"):
-                videos_data = self.cache.get_virtual_videos(playlist_id)
-                video_ids = [v["video_id"] for v in videos_data]
-            else:
-                videos = self.cache.get_videos(playlist_id)
-                if videos:
-                    video_ids = [v.id for v in videos]
-                else:
-                    video_ids = []
-        else:
-            # Search all cached transcripts
-            video_ids = self._get_all_cached_transcript_ids()
-
-        # Search in transcripts
-        for video_id in video_ids:
-            if len(results) >= limit:
-                break
-
-            cached = self.cache.get_transcript(video_id)
-            if not cached or cached.get("fetch_status") != "SUCCESS":
-                continue
-
-            try:
-                text = TranscriptFetcher.decompress_transcript(
-                    cached.get("transcript_text", b"")
-                ).lower()
-
-                if query in text:
-                    # Find context around the match
-                    idx = text.find(query)
-                    start = max(0, idx - 50)
-                    end = min(len(text), idx + len(query) + 50)
-                    context = text[start:end]
-
-                    results.append({
-                        "video_id": video_id,
-                        "context": f"...{context}...",
-                        "language": cached.get("language"),
-                    })
-            except Exception as e:
-                logger.debug(f"Error searching transcript {video_id}: {e}")
-                continue
-
-        return results
-
-    def _get_all_cached_transcript_ids(self) -> List[str]:
-        """Get all video IDs that have cached transcripts."""
-        import sqlite3
-        with sqlite3.connect(self.cache.db_path) as conn:
-            cursor = conn.execute(
-                "SELECT video_id FROM video_transcripts WHERE fetch_status = 'SUCCESS'"
-            )
-            return [row[0] for row in cursor.fetchall()]
 
     async def _batch_fetch_transcripts(self, args: dict[str, Any]) -> dict[str, Any]:
         """Fetch transcripts for all videos in a playlist."""
