@@ -200,10 +200,11 @@ class CommandResult:
 def run_command_capture(cmd: str, timeout: float = DEFAULT_CAPTURE_TIMEOUT) -> CommandResult:
     """Run a resolved command via the shell and CAPTURE its output (for MCP; the TUI streams).
 
-    Only the delta from ``run_command`` (above) is capture/text/errors/timeout/stdin — same
-    shell=True posture, same quoting contract. ``errors='replace'`` so non-UTF-8 tool output can't raise.
-    ``stdin=DEVNULL`` because under the MCP stdio server fd 0 is the JSON-RPC stream: an inherited
-    stdin would let a stdin-reading command swallow protocol messages (it gets EOF instead).
+    Only the delta from ``run_command`` (above) is capture/text/errors/timeout/stdin —
+    same shell=True posture, same quoting contract. ``errors='replace'`` so non-UTF-8
+    tool output can't raise. ``stdin=DEVNULL`` because under the MCP stdio server fd 0
+    is the JSON-RPC stream: an inherited stdin would let a stdin-reading command
+    swallow protocol messages (it gets EOF instead).
     On timeout the shell is killed and a partial result is returned with ``timed_out=True`` (note
     a pipeline's orphaned grandchildren may outlive the killed ``/bin/sh`` — a known shell=True limit).
     """
