@@ -9,6 +9,9 @@ Supports proxy configuration to work around YouTube IP blocking.
 import gzip
 import json
 import logging
+import shutil
+import subprocess
+import urllib.request
 from typing import Optional, List, Dict, Any, Tuple, TYPE_CHECKING
 from dataclasses import dataclass, asdict
 from datetime import datetime
@@ -75,6 +78,10 @@ class TranscriptFetcher:
         self.preferred_languages = preferred_languages or ['en']
         self.proxy_settings = proxy_settings
         self._api_instance = None
+        # yt-dlp is the fallback when youtube-transcript-api fails (see fetch_transcript).
+        self.ytdlp_path = shutil.which("yt-dlp")
+        if not self.ytdlp_path:
+            logger.warning("yt-dlp not on PATH: no fallback when the transcript API fails")
 
         # Import youtube_transcript_api here to fail gracefully
         try:
@@ -118,15 +125,28 @@ class TranscriptFetcher:
         self._api_instance = None  # Force recreation on next access
 
     def fetch_transcript(self, video_id: str) -> Tuple[Optional[TranscriptData], str]:
-        """Fetch transcript for a video.
+        """Fetch transcript for a video: youtube-transcript-api first, then yt-dlp.
 
-        Args:
-            video_id: YouTube video ID
+        yt-dlp is tried whenever the API does not succeed. Its answer wins when it is
+        definite (SUCCESS, or NOT_AVAILABLE: it read the video and found no captions);
+        if yt-dlp itself errors, the API's status is returned and the failure logged.
 
         Returns:
             Tuple of (TranscriptData, status) where status is:
-                'SUCCESS', 'NOT_AVAILABLE', 'ERROR', 'IP_BLOCKED'
+                'SUCCESS', 'NOT_AVAILABLE', 'ERROR: ...', 'IP_BLOCKED'
         """
+        result, status = self._fetch_via_api(video_id)
+        if status == 'SUCCESS' or not self.ytdlp_path:
+            return result, status
+        fb_result, fb_status = fetch_via_ytdlp(video_id, self.ytdlp_path)
+        if fb_status == 'SUCCESS' or fb_status in TERMINAL_TRANSCRIPT_STATUSES:
+            logger.info(f"yt-dlp fallback for {video_id}: {fb_status} (API said {status})")
+            return fb_result, fb_status
+        logger.warning(f"yt-dlp fallback failed for {video_id}: {fb_status} (API said {status})")
+        return result, status
+
+    def _fetch_via_api(self, video_id: str) -> Tuple[Optional[TranscriptData], str]:
+        """Fetch via youtube-transcript-api; same return contract as fetch_transcript."""
         if not self.api:
             return None, 'ERROR'
 
@@ -203,14 +223,10 @@ class TranscriptFetcher:
             elif error_name == 'VideoUnavailable':
                 logger.warning(f"Video {video_id} unavailable")
                 return None, 'NOT_AVAILABLE'
-            # XML parsing errors (empty response, video deleted, etc.)
-            elif error_name in ['ParseError', 'XMLSyntaxError'] or 'no element found' in error_str:
-                logger.info(f"Video {video_id} unavailable or has no transcript (parse error)")
-                return None, 'NOT_AVAILABLE'
-            # HTTP errors (403, 404, etc.)
-            elif 'http' in error_str or error_name == 'HTTPError':
-                logger.warning(f"HTTP error for video {video_id}: {error_name}")
-                return None, 'NOT_AVAILABLE'
+            # Everything else is transient (retried later, never cached). Notably an
+            # empty-body ParseError ("no element found") is how an outdated library
+            # fails, and every library error message contains the video's https:// URL,
+            # so neither may be read as "this video has no transcript".
             else:
                 error_msg = f"Error fetching transcript for {video_id}: {error_name}: {str(e)}"
                 logger.error(error_msg)
@@ -284,6 +300,98 @@ class TranscriptFetcher:
         header = f"Transcript ({transcript.language}, {type_str}):\n"
 
         return header + text
+
+
+# yt-dlp failures that mean the video itself is gone or locked: terminal, like the
+# API's VideoUnavailable. Anything else yt-dlp prints on failure is transient.
+_YTDLP_GONE = ("video unavailable", "private video", "has been removed", "account associated")
+
+
+def _choose_caption_track(info: Dict[str, Any]) -> Optional[Tuple[str, bool, List[Dict]]]:
+    """Pick the caption track in the video's ORIGINAL language from yt-dlp's info.
+
+    Order: a manual track in the video's language, any manual track, then YouTube's
+    auto-generated "<lang>-orig" track (ASR of the original audio — the other auto
+    tracks are machine translations of it). Returns (track_key, auto_generated,
+    formats), or None when the video has no usable captions.
+    """
+    lang = (info.get("language") or "").split("-")[0]  # 'language' is often absent
+    manual = {k: v for k, v in (info.get("subtitles") or {}).items() if k != "live_chat"}
+    auto = info.get("automatic_captions") or {}
+    for key, formats in manual.items():
+        if lang and key.split("-")[0] == lang:
+            return key, False, formats
+    if manual:
+        key = next(iter(manual))
+        return key, False, manual[key]
+    origs = [k for k in auto if k.endswith("-orig")]
+    candidates = [f"{lang}-orig", lang] if lang else []
+    if len(origs) == 1:  # unknown language but only one original track: unambiguous
+        candidates.append(origs[0])
+    for key in candidates:
+        if key in auto:
+            return key, True, auto[key]
+    return None
+
+
+def _parse_json3(body: bytes) -> List[TranscriptSegment]:
+    """YouTube's json3 caption format -> segments, dropping empty/newline events."""
+    segments = []
+    for event in json.loads(body)["events"]:
+        text = "".join(seg["utf8"] for seg in event.get("segs", [])).strip()
+        if text:
+            segments.append(TranscriptSegment(
+                start=event["tStartMs"] / 1000,
+                duration=event.get("dDurationMs", 0) / 1000,
+                text=text,
+            ))
+    return segments
+
+
+def fetch_via_ytdlp(video_id: str, ytdlp_path: str,
+                    timeout: int = 120) -> Tuple[Optional[TranscriptData], str]:
+    """Fetch a transcript with yt-dlp; same (data, status) contract as fetch_transcript.
+
+    One `yt-dlp -J` call reads the video's caption tracks; the chosen track's json3
+    URL is then downloaded directly (no yt-dlp file juggling).
+    """
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    try:
+        proc = subprocess.run([ytdlp_path, "-J", "--skip-download", "--no-warnings", url],
+                              capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, "ERROR: yt-dlp timed out"
+    if proc.returncode != 0:
+        lines = proc.stderr.strip().splitlines()
+        message = lines[-1] if lines else f"exit code {proc.returncode}"
+        if any(marker in message.lower() for marker in _YTDLP_GONE):
+            return None, "NOT_AVAILABLE"
+        return None, f"ERROR: yt-dlp: {message}"
+
+    track = _choose_caption_track(json.loads(proc.stdout))
+    if track is None:
+        return None, "NOT_AVAILABLE"
+    key, auto_generated, formats = track
+    json3_url = next((f["url"] for f in formats if f.get("ext") == "json3"), None)
+    if json3_url is None:
+        return None, f"ERROR: yt-dlp: no json3 format for caption track {key}"
+    try:
+        with urllib.request.urlopen(json3_url, timeout=timeout) as response:
+            body = response.read()
+    except OSError as e:
+        return None, f"ERROR: caption download failed: {e}"
+    if not body:  # an empty body is how YouTube refuses a request: transient
+        return None, f"ERROR: empty caption response for track {key}"
+    segments = _parse_json3(body)
+    if not segments:
+        return None, f"ERROR: caption track {key} parsed to no text"
+    return TranscriptData(
+        video_id=video_id,
+        language=key.removesuffix("-orig"),
+        auto_generated=auto_generated,
+        segments=segments,
+        fetched_at=datetime.utcnow().isoformat() + 'Z',
+    ), 'SUCCESS'
 
 
 def fetch_and_cache_transcript(fetcher: "TranscriptFetcher", cache, video_id: str):

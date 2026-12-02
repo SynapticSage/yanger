@@ -373,18 +373,27 @@ class YangerMCPServer:
                 # Video Management
                 Tool(
                     name="list_videos",
-                    description="List all videos in a playlist.",
+                    description="List videos in a playlist, in playlist order (for the imported "
+                                "History: newest watched first). Each video carries "
+                                "transcript_status: null = never fetched, 'SUCCESS' = cached, "
+                                "'NOT_AVAILABLE' = has no captions. 'total' is the playlist size; "
+                                "page with offset.",
                     inputSchema={
                         "type": "object",
                         "properties": {
                             "playlist_id": {
                                 "type": "string",
-                                "description": "The YouTube playlist ID",
+                                "description": "The playlist ID (imported playlists: 'virtual_<id>')",
                             },
                             "limit": {
                                 "type": "integer",
                                 "description": "Maximum number of videos to return",
                                 "default": 50,
+                            },
+                            "offset": {
+                                "type": "integer",
+                                "description": "Number of videos to skip from the start",
+                                "default": 0,
                             },
                         },
                         "required": ["playlist_id"],
@@ -620,8 +629,10 @@ class YangerMCPServer:
                 ),
                 Tool(
                     name="batch_fetch_transcripts",
-                    description="Fetch transcripts for all videos in a playlist. "
-                                "Does not use YouTube API quota. Results are cached for future use.",
+                    description="Fetch transcripts for a playlist's videos in playlist order "
+                                "(imported History: newest watched first), resuming where earlier "
+                                "calls stopped. Does not use YouTube API quota. Results are cached; "
+                                "the result reports how many videos still lack a transcript.",
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -631,7 +642,8 @@ class YangerMCPServer:
                             },
                             "limit": {
                                 "type": "integer",
-                                "description": "Maximum number of videos to process",
+                                "description": "Maximum number of NEW fetch attempts; videos "
+                                               "already cached are skipped and do not count",
                                 "default": 50,
                             },
                             "skip_cached": {
@@ -1606,7 +1618,9 @@ class YangerMCPServer:
             virtual = await asyncio.to_thread(self.cache.get_virtual_playlists)
             for vp in virtual:
                 result.append({
-                    "id": vp["id"],
+                    # The displayed form every other tool recognizes as virtual; the
+                    # bare id was routed to the YouTube API as if it were a real one.
+                    "id": f"virtual_{vp['id']}",
                     "title": vp["title"],
                     "description": vp.get("description", ""),
                     "video_count": vp.get("video_count", 0),
@@ -1625,9 +1639,9 @@ class YangerMCPServer:
         if playlist_id.startswith("virtual_"):
             virtual = await asyncio.to_thread(self.cache.get_virtual_playlists)
             for vp in virtual:
-                if vp["id"] == playlist_id:
+                if vp["id"] == playlist_id.removeprefix("virtual_"):
                     return {
-                        "id": vp["id"],
+                        "id": playlist_id,
                         "title": vp["title"],
                         "description": vp.get("description", ""),
                         "video_count": vp.get("video_count", 0),
@@ -1761,12 +1775,13 @@ class YangerMCPServer:
         """List videos in a playlist."""
         playlist_id = args["playlist_id"]
         limit = args.get("limit", 50)
+        offset = args.get("offset", 0)
 
         # Check if virtual playlist
         if playlist_id.startswith("virtual_"):
             videos = await asyncio.to_thread(self.cache.get_virtual_videos, playlist_id)
             result = []
-            for v in videos[:limit]:
+            for v in videos[offset:offset + limit]:
                 result.append({
                     "video_id": v.get("video_id"),
                     "title": v.get("title", "Unknown"),
@@ -1774,19 +1789,25 @@ class YangerMCPServer:
                     "added_at": v.get("added_at"),
                     "position": v.get("position", 0),
                 })
-            return {"videos": result, "count": len(result), "playlist_id": playlist_id}
+        else:
+            # Try cache first
+            videos = await asyncio.to_thread(self.cache.get_videos, playlist_id)
 
-        # Try cache first
-        videos = await asyncio.to_thread(self.cache.get_videos, playlist_id)
+            if videos is None:
+                # Fetch from API
+                videos = await asyncio.to_thread(self.api_client.get_playlist_items, playlist_id)
+                await asyncio.to_thread(self.cache.set_videos, playlist_id, videos)
+            self._remember_items(playlist_id, videos)  # undo data for later removes/moves (2.2)
 
-        if videos is None:
-            # Fetch from API
-            videos = await asyncio.to_thread(self.api_client.get_playlist_items, playlist_id)
-            await asyncio.to_thread(self.cache.set_videos, playlist_id, videos)
-        self._remember_items(playlist_id, videos)  # undo data for later removes/moves (2.2)
+            result = [self._video_dict(v) for v in videos[offset:offset + limit]]
 
-        result = [self._video_dict(v) for v in videos[:limit]]
-        return {"videos": result, "count": len(result), "playlist_id": playlist_id}
+        # Let a client see which videos still need a transcript without fetching any.
+        statuses = await asyncio.to_thread(
+            self.cache.get_transcript_statuses, [v["video_id"] for v in result])
+        for v in result:
+            v["transcript_status"] = statuses.get(v["video_id"])  # None = never fetched
+        return {"videos": result, "count": len(result), "total": len(videos),
+                "offset": offset, "playlist_id": playlist_id}
 
     async def _add_video(self, args: dict[str, Any]) -> dict[str, Any]:
         """Add a video to a playlist."""
@@ -2467,16 +2488,17 @@ class YangerMCPServer:
             proxy_settings = self._load_proxy_settings()
             self.transcript_fetcher = TranscriptFetcher(proxy_settings=proxy_settings)
 
-        # Get videos
+        # Get videos (all of them: `limit` caps fetch attempts, not the list, so each
+        # call advances past what earlier calls already fetched)
         if playlist_id.startswith("virtual_"):
             videos_data = self.cache.get_virtual_videos(playlist_id)
-            video_ids = [v["video_id"] for v in videos_data[:limit]]
+            video_ids = [v["video_id"] for v in videos_data]
         else:
             self._ensure_auth()
             videos = self.cache.get_videos(playlist_id)
             if videos is None:
                 videos = self.api_client.get_playlist_items(playlist_id)
-            video_ids = [v.id for v in videos[:limit]]
+            video_ids = [v.id for v in videos]
 
         # Fetch transcripts
         fetched = []
@@ -2484,6 +2506,8 @@ class YangerMCPServer:
         failed = []
 
         for video_id in video_ids:
+            if len(fetched) + len(failed) >= limit:
+                break
             # Check cache if skip_cached is enabled. Skip only FINAL rows; a legacy
             # poisoned transient row is refetched (same read policy as should_refetch).
             if skip_cached:
@@ -2509,14 +2533,20 @@ class YangerMCPServer:
                     "reason": status,
                 })
 
+        statuses = self.cache.get_transcript_statuses(video_ids)
+        remaining = sum(1 for v in video_ids if should_refetch(statuses.get(v)))
         return {
             "playlist_id": playlist_id,
             "fetched_count": len(fetched),
             "skipped_count": len(skipped),
             "failed_count": len(failed),
+            "remaining_count": remaining,
+            "total_videos": len(video_ids),
             "fetched": fetched,
             "failed": failed,
-            "message": f"Fetched {len(fetched)} transcripts, skipped {len(skipped)} cached, {len(failed)} unavailable",
+            "message": (f"Fetched {len(fetched)} transcripts, skipped {len(skipped)} cached, "
+                        f"{len(failed)} failed; {remaining} of {len(video_ids)} videos "
+                        f"still without a final transcript status"),
         }
 
     # --- Fabric Integration ---

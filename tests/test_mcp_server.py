@@ -79,9 +79,10 @@ def mock_cache(tmp_path):
     ]
 
     # Virtual playlists
+    # Rows store the raw id; tools show it as "virtual_watchlater".
     cache.get_virtual_playlists.return_value = [
         {
-            "id": "virtual_watchlater",
+            "id": "watchlater",
             "title": "Watch Later (Imported)",
             "description": "Imported from Takeout",
             "video_count": 100,
@@ -122,6 +123,7 @@ def mock_cache(tmp_path):
 
     # Transcript
     cache.get_transcript.return_value = None  # Not cached by default
+    cache.get_transcript_statuses.return_value = {}  # nothing fetched yet
 
     return cache
 

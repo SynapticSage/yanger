@@ -97,3 +97,6 @@ Takeout-4/YouTube and YouTube Music
 data/
 journal
 .claude/
+
+# Oxen data-versioning repo (tracks data/ only; see .oxenignore)
+.oxen/

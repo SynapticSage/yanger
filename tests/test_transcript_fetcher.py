@@ -42,6 +42,7 @@ class TestTranscriptFetcher:
         fetcher._api_available = False
         fetcher.errors = {}
         fetcher.preferred_languages = ['en']
+        fetcher.ytdlp_path = None  # API path only; the yt-dlp fallback has its own tests
 
         result, status = fetcher.fetch_transcript("test_video")
         assert result is None
@@ -141,6 +142,7 @@ class TestTranscriptFetcherWithMockAPI:
         fetcher._api_instance = mock_api
         fetcher.errors = mock_errors or {}
         fetcher.preferred_languages = ['en']
+        fetcher.ytdlp_path = None  # API path only; the yt-dlp fallback has its own tests
         return fetcher
 
     def test_fetch_transcript_success(self, mock_youtube_transcript_api):
