@@ -362,3 +362,53 @@ def test_sync_ctrl_c_while_waiting_prints_finish_later(monkeypatch, tmp_path):
     assert "you pressed Ctrl+C" in result.output
     assert "Your Google data is ready" in result.output
     assert "yanger takeout" in result.output
+
+
+def test_sync_resume_finds_export_chrome_saved_to_home_downloads(monkeypatch, tmp_path):
+    """Once the routine exits, Chrome saves to ~/Downloads, not --download-dir;
+    --resume must still find that export (and say where it found it)."""
+    home = _sandbox_home(monkeypatch, tmp_path)
+    (home / "Downloads").mkdir()
+    _watch_later_zip(home / "Downloads" / "takeout-20261202T001309Z-1-001.zip")
+    (home / "Downloads" / "unrelated.zip").write_bytes(b"not an export")
+    _forbid_browser(monkeypatch)
+
+    result = CliRunner().invoke(cli, ["sync", "--resume", "--download-dir", str(tmp_path / "dl")],
+                                input="y\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Downloads" in result.output
+    assert "takeout-20261202T001309Z-1-001.zip" in result.output
+    assert "unrelated.zip" not in result.output
+    assert "Import Complete" in result.output
+
+
+def test_sync_resume_prefers_download_dir_over_home_downloads(monkeypatch, tmp_path):
+    home = _sandbox_home(monkeypatch, tmp_path)
+    (home / "Downloads").mkdir()
+    _watch_later_zip(home / "Downloads" / "takeout-20230101T000000Z-001.zip")
+    downloads = tmp_path / "dl"
+    downloads.mkdir()
+    _watch_later_zip(downloads / "takeout-20240101T000000Z-001.zip")
+    _forbid_browser(monkeypatch)
+
+    result = CliRunner().invoke(cli, ["sync", "--resume", "--download-dir", str(downloads)],
+                                input="y\n")
+
+    assert result.exit_code == 0, result.output
+    assert "takeout-20240101T000000Z-001.zip" in result.output
+    assert "takeout-20230101T000000Z-001.zip" not in result.output
+
+
+def test_sync_resume_home_downloads_partial_blocks_import_and_is_named(monkeypatch, tmp_path):
+    home = _sandbox_home(monkeypatch, tmp_path)
+    (home / "Downloads").mkdir()
+    _watch_later_zip(home / "Downloads" / "takeout-20261202T001309Z-1-001.zip")
+    (home / "Downloads" / "takeout-20261202T001309Z-1-002.zip.crdownload").write_bytes(b"part")
+
+    result = CliRunner().invoke(cli, ["sync", "--resume", "--wait-minutes", "0",
+                                      "--download-dir", str(tmp_path / "dl")])
+
+    assert result.exit_code == 0, result.output
+    assert "takeout-20261202T001309Z-1-002.zip.crdownload" in result.output
+    assert "Import Complete" not in result.output
