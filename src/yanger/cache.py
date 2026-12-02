@@ -82,11 +82,36 @@ def _migration_2_quota_usage(conn) -> None:
     )
 
 
+def _migration_3_watch_events(conn) -> None:
+    """v3 (roadmap 4.1): watch_events, one row per watch read from a Takeout watch history.
+
+    Independent of virtual playlists: replacing or deleting History never deletes events.
+    watched_at is ISO-8601 UTC truncated to seconds ('2025-08-13T23:50:23+00:00'), so the
+    same watch read from the HTML export (seconds) and the JSON export (millis) is one row.
+    is_ad marks an ad impression ("From Google Ads"), so analyses can exclude ads.
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS watch_events (
+            video_id TEXT NOT NULL,
+            watched_at TEXT NOT NULL,
+            title TEXT,
+            channel_title TEXT,
+            channel_id TEXT,
+            is_ad INTEGER NOT NULL DEFAULT 0,
+            imported_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (video_id, watched_at)
+        )
+        """
+    )
+
+
 # Append new migrations here; never reorder or delete existing entries (user_version is a
 # durable index into this tuple).
 _MIGRATIONS = (
     _migration_1_virtual_video_metadata,
     _migration_2_quota_usage,
+    _migration_3_watch_events,
 )
 
 
@@ -703,10 +728,14 @@ class PersistentCache:
                     """, (playlist_id,))
                     max_position = cursor.fetchone()[0] or -1
                     
-                    # Add only new videos
+                    # Add new videos; backfill empty fields of existing ones (S16)
                     new_videos_count = 0
+                    backfilled_count = 0
                     for video in videos:
-                        if video['video_id'] not in existing_video_ids:
+                        if video['video_id'] in existing_video_ids:
+                            backfilled_count += self._backfill_virtual_video(
+                                conn, playlist_id, video)
+                        else:
                             max_position += 1
                             conn.execute("""
                                 INSERT OR IGNORE INTO virtual_videos
@@ -734,8 +763,9 @@ class PersistentCache:
                     """, (playlist_id, description, playlist_id))
                     
                     conn.commit()
-                    logger.info(f"Merged {new_videos_count} new videos into playlist '{name}'")
-                    
+                    logger.info(f"Merged {new_videos_count} new videos into playlist '{name}'; "
+                                f"backfilled {backfilled_count} existing")
+
                 else:
                     # Replace mode: delete existing videos and add new ones
                     conn.execute("DELETE FROM virtual_videos WHERE playlist_id = ?", (playlist_id,))
@@ -770,6 +800,71 @@ class PersistentCache:
             # Create new playlist
             return self.import_virtual_playlist(name, videos, source, description)
     
+    @staticmethod
+    def _backfill_virtual_video(conn, playlist_id: str, video: Dict) -> int:
+        """Merge mode (S16): fill an existing row's empty title / channel and move added_at
+        forward, never overwriting a known title (e.g. one fetch-metadata wrote) or moving
+        added_at back. Returns 1 if the row changed, else 0.
+
+        added_at compares as text, which is chronological for the UTC ISO strings the
+        Takeout parsers produce.
+        """
+        result = conn.execute("""
+            UPDATE virtual_videos SET
+                title = COALESCE(NULLIF(title, ''), NULLIF(:title, ''), title),
+                channel_title = COALESCE(NULLIF(channel_title, ''), NULLIF(:channel, ''),
+                                         channel_title),
+                added_at = CASE WHEN :added_at IS NOT NULL
+                                 AND (added_at IS NULL OR added_at < :added_at)
+                                THEN :added_at ELSE added_at END
+            WHERE playlist_id = :playlist_id AND video_id = :video_id AND (
+                (COALESCE(title, '') = '' AND COALESCE(:title, '') != '')
+                OR (COALESCE(channel_title, '') = '' AND COALESCE(:channel, '') != '')
+                OR (:added_at IS NOT NULL AND (added_at IS NULL OR added_at < :added_at))
+            )
+        """, {
+            'playlist_id': playlist_id,
+            'video_id': video['video_id'],
+            'title': video.get('title'),       # optional, as on insert
+            'channel': video.get('channel'),
+            'added_at': video.get('added_at'),
+        })
+        return result.rowcount
+
+    def add_watch_events(self, events: List[Dict]) -> Dict[str, int]:
+        """Store watch events (roadmap 4.1), one row per (video_id, watched_at).
+
+        Each event needs video_id, watched_at (UTC ISO seconds, or None), title,
+        channel_title, channel_id and is_ad. A re-import is idempotent: an existing row
+        is kept, and only its NULL title / channel / channel id are filled.
+        Returns {'new', 'existing', 'no_watched_at'}; an event without a watched_at time
+        cannot be keyed, so it is counted and not stored.
+        """
+        counts = {'new': 0, 'existing': 0, 'no_watched_at': 0}
+        rows = []
+        for e in events:
+            if e['watched_at'] is None:
+                counts['no_watched_at'] += 1
+                continue
+            rows.append((e['video_id'], e['watched_at'], e['title'], e['channel_title'],
+                         e['channel_id'], int(e['is_ad'])))
+        with self._connect() as conn:
+            before = conn.execute("SELECT COUNT(*) FROM watch_events").fetchone()[0]
+            conn.executemany("""
+                INSERT INTO watch_events
+                    (video_id, watched_at, title, channel_title, channel_id, is_ad)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(video_id, watched_at) DO UPDATE SET
+                    title = COALESCE(watch_events.title, excluded.title),
+                    channel_title = COALESCE(watch_events.channel_title, excluded.channel_title),
+                    channel_id = COALESCE(watch_events.channel_id, excluded.channel_id)
+            """, rows)
+            after = conn.execute("SELECT COUNT(*) FROM watch_events").fetchone()[0]
+            conn.commit()
+        counts['new'] = after - before
+        counts['existing'] = len(rows) - counts['new']
+        return counts
+
     def get_virtual_playlists(self) -> List[Dict]:
         """Get all virtual playlists.
         

@@ -4,13 +4,16 @@ Extracts Watch Later and History data from Google Takeout exports.
 """
 # Modified: 2025-08-14
 
+import collections
 import csv
+import dataclasses
+import html
 import io
 import json
 import logging
 import re
 import zipfile
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 from dataclasses import dataclass, field
@@ -20,6 +23,68 @@ from dateutil import parser as dateutil_parser
 from .models import is_valid_video_id
 
 logger = logging.getLogger(__name__)
+
+# watch-history.html (Takeout's default history format). Each record is one
+# `<div class="outer-cell ...">`; its body cell holds, <br>-separated:
+#   Watched <a href=".../watch?v=ID">TITLE</a>
+#   <a href=".../channel/UC...">CHANNEL</a>      (absent on removed videos and ads)
+#   Watched at 9:42 PM                     (ads only; one line per impression)
+#   Aug 13, 2025, 7:50:23 PM EDT           (always last)
+_HTML_BODY_RE = re.compile(r'<div class="content-cell[^"]*mdl-typography--body-1">(.*?)</div>', re.S)
+_HTML_ANCHOR_RE = re.compile(r'<a href="([^"]*)">(.*?)</a>', re.S)
+_HTML_CHANNEL_RE = re.compile(r'<a href="[^"]*/channel/([^"/?]+)">(.*?)</a>', re.S)
+_HTML_WATCH_HREF_RE = re.compile(r'href="[^"]*watch\?v=')
+# Right boundary: a malformed 12-char id is skipped, not truncated to 11.
+_WATCH_ID_RE = re.compile(r'watch\?v=([a-zA-Z0-9_-]{11})(?![a-zA-Z0-9_-])')
+# Explicit zone table: dateutil resolves "EDT" only when the machine's own zone is US
+# Eastern (else it warns and returns a naive time). An unlisted zone counts as unparsed_time.
+_HTML_ZONE_OFFSETS = {
+    'UTC': 0, 'GMT': 0, 'EST': -5, 'EDT': -4, 'CST': -6, 'CDT': -5, 'MST': -7, 'MDT': -6,
+    'PST': -8, 'PDT': -7, 'AKST': -9, 'AKDT': -8, 'HST': -10,
+}
+
+
+def _parse_html_watch_time(stamp: str) -> Optional[datetime]:
+    """'Aug 13, 2025, 7:50:23 PM EDT' -> aware UTC datetime, or None if unparseable."""
+    text = html.unescape(stamp).replace(' ', ' ').replace('\xa0', ' ').strip()
+    body, _, zone = text.rpartition(' ')
+    if zone not in _HTML_ZONE_OFFSETS:
+        return None
+    try:
+        naive = datetime.strptime(body, '%b %d, %Y, %I:%M:%S %p')
+    except ValueError:
+        return None
+    offset = timezone(timedelta(hours=_HTML_ZONE_OFFSETS[zone]))
+    return naive.replace(tzinfo=offset).astimezone(timezone.utc)
+
+
+def _latest_per_video(watches: List['TakeoutVideo']) -> List['TakeoutVideo']:
+    """One entry per video: the first in `watches` order (newest first, so its latest watch).
+
+    A None title / channel / channel_id is filled from a later (older) watch of the same
+    video. Entries are copies, so the watch events themselves stay as read.
+    """
+    latest: Dict[str, TakeoutVideo] = {}
+    for w in watches:
+        kept = latest.get(w.video_id)  # absent = first watch of this video
+        if kept is None:
+            latest[w.video_id] = dataclasses.replace(w)
+            continue
+        for name in ('title', 'channel', 'channel_id'):
+            if getattr(kept, name) is None:
+                setattr(kept, name, getattr(w, name))
+    return list(latest.values())
+
+
+def _watch_sort_key(w: 'TakeoutVideo') -> Tuple[bool, float]:
+    """Newest first; watches without a time last."""
+    return (w.added_at is None, -w.added_at.timestamp() if w.added_at else 0.0)
+
+
+def _watch_key(w: 'TakeoutVideo') -> Tuple[str, Optional[datetime]]:
+    """Same-watch key across exports: video id + watched-at truncated to seconds, the key
+    watch_events is stored under (see cli.takeout)."""
+    return (w.video_id, w.added_at.replace(microsecond=0) if w.added_at else None)
 
 
 @dataclass
@@ -31,7 +96,9 @@ class TakeoutVideo:
     channel: Optional[str] = None
     duration_ms: Optional[int] = None
     playlist_name: Optional[str] = None
-    
+    channel_id: Optional[str] = None
+    is_ad: bool = False  # watch history: an ad impression ("From Google Ads")
+
     def to_dict(self) -> Dict:
         """Convert to dictionary for JSON export."""
         return {
@@ -51,6 +118,8 @@ class TakeoutPlaylist:
     source: str  # 'watch_later', 'history', or playlist name
     videos: List[TakeoutVideo] = field(default_factory=list)
     extracted_at: datetime = field(default_factory=datetime.now)
+    # History only: every watch, newest first (videos holds the latest watch per video).
+    watches: List[TakeoutVideo] = field(default_factory=list)
     
     def to_dict(self) -> Dict:
         """Convert to dictionary for JSON export."""
@@ -85,7 +154,11 @@ class TakeoutParser:
         self.history_videos: List[TakeoutVideo] = []
         self.playlist_videos: Dict[str, List[TakeoutVideo]] = {}
         self.video_metadata: Dict[str, Dict] = {}
-        
+        # Watch-history rows not stored, by kind (accumulates across a process_multiple run):
+        # no_video_id, unparsed_time (kept as a video, but no event), extra_ad_impression,
+        # unrecognized_row (a watch link outside any recognized record: layout drift).
+        self.history_skipped: collections.Counter = collections.Counter()
+
     def process_path(self, path: Union[str, Path]) -> Dict[str, TakeoutPlaylist]:
         """Process a takeout zip file or directory.
         
@@ -125,7 +198,16 @@ class TakeoutParser:
                 
                 # Merge playlists
                 for name, playlist in playlists.items():
-                    if name in all_playlists:
+                    if name in all_playlists and all_playlists[name].watches and playlist.watches:
+                        # History: union the watches (one watch seen in two exports is
+                        # kept once), then recompute the latest watch per video.
+                        merged = all_playlists[name]
+                        seen = {_watch_key(w) for w in merged.watches}
+                        new_watches = [w for w in playlist.watches if _watch_key(w) not in seen]
+                        merged.watches = sorted(merged.watches + new_watches, key=_watch_sort_key)
+                        merged.videos = _latest_per_video(merged.watches)
+                        logger.info(f"Merged {len(new_watches)} new watches into {name}")
+                    elif name in all_playlists:
                         # Merge videos, avoiding duplicates
                         existing_ids = {v.video_id for v in all_playlists[name].videos}
                         new_videos = [v for v in playlist.videos if v.video_id not in existing_ids]
@@ -187,24 +269,19 @@ class TakeoutParser:
             history_dir = f"{youtube_folder}/{self.HISTORY_FOLDER}"
             json_history_path = f"{history_dir}/{self.WATCH_HISTORY_JSON_FILE}"
             history_path = f"{history_dir}/{self.WATCH_HISTORY_FILE}"
-            history_parse = self._parse_watch_history_content
+            history_parse = self._parse_watch_history_events_content
             if json_history_path in zf.namelist():
                 history_path = json_history_path
-                history_parse = self._parse_watch_history_json_content
+                history_parse = self._parse_watch_history_json_events_content
             if history_path in zf.namelist():
                 with zf.open(history_path) as f:
                     try:
-                        videos = history_parse(f.read().decode('utf-8'))
+                        watches = history_parse(f.read().decode('utf-8'))
                     except UnicodeDecodeError as e:  # skip history, keep the playlists
                         logger.error(f"Error reading watch history {history_path}: {e}")
-                        videos = []
-                    if videos:
-                        playlists['History (Imported)'] = TakeoutPlaylist(
-                            name='History (Imported)',
-                            source='history',
-                            videos=videos
-                        )
-                        logger.info(f"Found {len(videos)} videos in History")
+                        watches = []
+                    if watches:
+                        playlists['History (Imported)'] = self._history_playlist(watches)
             
             # Process other playlists
             playlist_folder = f"{youtube_folder}/{self.PLAYLISTS_FOLDER}/"
@@ -272,20 +349,16 @@ class TakeoutParser:
         
         # Process Watch History: prefer JSON (keeps watched-at, title, channel) over HTML
         history_path = youtube_path / self.HISTORY_FOLDER / self.WATCH_HISTORY_FILE
-        history_parse = self._parse_watch_history
+        history_parse = self._parse_watch_history_events_content
         json_history_path = youtube_path / self.HISTORY_FOLDER / self.WATCH_HISTORY_JSON_FILE
         if json_history_path.exists():
             history_path = json_history_path
-            history_parse = self._parse_watch_history_json
+            history_parse = self._parse_watch_history_json_events_content
         if history_path.exists():
-            videos = history_parse(history_path)
-            if videos:
-                playlists['History (Imported)'] = TakeoutPlaylist(
-                    name='History (Imported)',
-                    source='history',
-                    videos=videos
-                )
-                logger.info(f"Found {len(videos)} videos in History")
+            with open(history_path, 'r', encoding='utf-8') as f:
+                watches = history_parse(f.read())
+            if watches:
+                playlists['History (Imported)'] = self._history_playlist(watches)
         
         # Process other playlists
         playlists_dir = youtube_path / self.PLAYLISTS_FOLDER
@@ -361,58 +434,102 @@ class TakeoutParser:
         
         return videos
     
-    def _parse_watch_history(self, html_path: Path) -> List[TakeoutVideo]:
-        """Parse watch history HTML file.
-        
-        Args:
-            html_path: Path to the HTML file
-            
-        Returns:
-            List of TakeoutVideo objects
-        """
-        with open(html_path, 'r', encoding='utf-8') as f:
-            return self._parse_watch_history_content(f.read())
-    
+    def _history_playlist(self, watches: List[TakeoutVideo]) -> TakeoutPlaylist:
+        """History (Imported): one row per video (its latest watch), plus every watch."""
+        videos = _latest_per_video(watches)
+        logger.info(f"Found {len(videos)} videos ({len(watches)} watches) in History")
+        return TakeoutPlaylist(name='History (Imported)', source='history',
+                               videos=videos, watches=watches)
+
+    def _record_history_skips(self, skipped: collections.Counter) -> None:
+        """Log this parse's skipped rows by kind and add them to self.history_skipped."""
+        for kind, count in sorted(skipped.items()):
+            log = logger.error if kind == 'unrecognized_row' else logger.warning
+            log(f"Watch history: {count} row(s) skipped ({kind})")
+        self.history_skipped.update(skipped)
+
     def _parse_watch_history_content(self, content: str) -> List[TakeoutVideo]:
-        """Parse watch history HTML content.
-        
-        Args:
-            content: HTML content as string
-            
-        Returns:
-            List of TakeoutVideo objects
+        """Parse watch-history.html content: one entry per video, carrying its latest watch."""
+        return _latest_per_video(self._parse_watch_history_events_content(content))
+
+    def _parse_watch_history_events_content(self, content: str) -> List[TakeoutVideo]:
+        """Parse watch-history.html content into one TakeoutVideo per watch, newest first.
+
+        added_at is the watched-at time in UTC; a rewatch is its own entry. A record whose
+        first link is not a watch link (a viewed post, a visited page, a survey) is not a
+        watch and is skipped uncounted. Every other skip is counted by kind in
+        self.history_skipped.
         """
-        videos = []
-        
-        # Extract video IDs from watch URLs
-        pattern = r'watch\?v=([a-zA-Z0-9_-]{11})'
-        matches = re.findall(pattern, content)
-        
-        # Remove duplicates while preserving order
-        seen = set()
-        for video_id in matches:
-            if video_id not in seen and self._is_valid_video_id(video_id):
-                seen.add(video_id)
-                videos.append(TakeoutVideo(
-                    video_id=video_id,
-                    playlist_name="History"
-                ))
-        
-        return videos
-    
-    def _parse_watch_history_json(self, json_path: Path) -> List[TakeoutVideo]:
-        """Parse a watch-history.json file (see _parse_watch_history_json_content)."""
-        with open(json_path, 'r', encoding='utf-8') as f:
-            return self._parse_watch_history_json_content(f.read())
-    
+        watches: List[TakeoutVideo] = []
+        skipped: collections.Counter = collections.Counter()
+        recognized = 0
+        for cell in content.split('<div class="outer-cell')[1:]:
+            body_match = _HTML_BODY_RE.search(cell)
+            if not body_match:
+                continue
+            body = body_match.group(1)
+            anchor = _HTML_ANCHOR_RE.search(body)
+            if not anchor or 'watch?v=' not in anchor.group(1):
+                continue
+            recognized += 1
+            url = html.unescape(anchor.group(1))
+            id_match = _WATCH_ID_RE.search(url)
+            if not id_match or not self._is_valid_video_id(id_match.group(1)):
+                skipped['no_video_id'] += 1
+                continue
+
+            segments = body.split('<br>')
+            # An ad row lists one "Watched at H:MM PM" line per impression but no date for
+            # them, and the row stamp is not reliably any one of them; only the row stamp
+            # becomes an event, and the other impressions are counted, not stored.
+            impressions = sum(1 for seg in segments if seg.startswith('Watched at'))
+            if impressions > 1:
+                skipped['extra_ad_impression'] += impressions - 1
+            added_at = _parse_html_watch_time(segments[-1])
+            if added_at is None:
+                skipped['unparsed_time'] += 1  # the video is kept; it just gets no event
+
+            # A removed video's title is its URL: leave None so fetch-metadata can fill it.
+            title = html.unescape(anchor.group(2)).strip()
+            if not title or title == url:
+                title = None
+            channel = channel_id = None
+            channel_match = _HTML_CHANNEL_RE.search(body)
+            if channel_match:
+                channel_id = channel_match.group(1)
+                channel = html.unescape(channel_match.group(2)).strip() or None
+
+            watches.append(TakeoutVideo(
+                video_id=id_match.group(1),
+                added_at=added_at,
+                title=title,
+                channel=channel,
+                playlist_name="History",
+                channel_id=channel_id,
+                is_ad='From Google Ads' in cell,
+            ))
+
+        # Layout-drift guard: a watch link outside every recognized record would otherwise
+        # vanish silently (the old id-only regex caught them all).
+        unrecognized = len(_HTML_WATCH_HREF_RE.findall(content)) - recognized
+        if unrecognized > 0:
+            skipped['unrecognized_row'] += unrecognized
+        self._record_history_skips(skipped)
+        return watches
+
     def _parse_watch_history_json_content(self, content: str) -> List[TakeoutVideo]:
-        """Parse watch-history.json content: an array of activity records, newest first.
-        
+        """Parse watch-history.json content: one entry per video. A repeated video keeps
+        its first (most recent) record, matching the HTML parser's keep-first dedupe."""
+        return _latest_per_video(self._parse_watch_history_json_events_content(content))
+
+    def _parse_watch_history_json_events_content(self, content: str) -> List[TakeoutVideo]:
+        """Parse watch-history.json content into one TakeoutVideo per watch, newest first.
+
         Google publishes no schema; the observed record shape is
         {"title": "Watched <title>", "titleUrl": ".../watch?v=<id>",
-         "subtitles": [{"name": <channel>}], "time": "2024-01-15T12:00:00.123Z", ...}.
-        Records without a watch URL (searches, posts) are skipped. A repeated video keeps
-        its first (most recent) record, matching the HTML parser's keep-first dedupe.
+         "subtitles": [{"name": <channel>, "url": ".../channel/UC..."}],
+         "details": [{"name": "From Google Ads"}], "time": "2024-01-15T12:00:00.123Z", ...}.
+        Records without a watch URL (searches, posts) are skipped. added_at is in UTC.
         """
         try:
             records = json.loads(content)
@@ -424,28 +541,25 @@ class TakeoutParser:
             return []
         
         videos = []
-        seen = set()
+        skipped: collections.Counter = collections.Counter()
         for record in records:
             if not isinstance(record, dict):
                 continue
             url = record.get('titleUrl')  # optional: absent on searches and some posts
-            # Right boundary: a malformed 12-char id is skipped, not truncated to 11.
-            match = (re.search(r'watch\?v=([a-zA-Z0-9_-]{11})(?![a-zA-Z0-9_-])', url)
-                     if isinstance(url, str) else None)
+            match = _WATCH_ID_RE.search(url) if isinstance(url, str) else None
             if not match or not self._is_valid_video_id(match.group(1)):
                 continue
             video_id = match.group(1)
-            if video_id in seen:
-                continue
-            seen.add(video_id)
-            
+
             added_at = None
             try:
                 # isoparse, not fromisoformat: Py3.10's fromisoformat rejects 'Z' and
                 # fractions that are not 3 or 6 digits.
                 added_at = dateutil_parser.isoparse(record.get('time'))
+                if added_at.tzinfo is not None:  # UTC, so added_at strings sort as text
+                    added_at = added_at.astimezone(timezone.utc)
             except (ValueError, TypeError, OverflowError):
-                pass  # missing or unparseable time -> leave added_at None
+                skipped['unparsed_time'] += 1  # the video is kept; it just gets no event
             
             # The "Watched " prefix is English-only; other locales keep their prefix in
             # the title. A removed video's title is its URL: leave None so
@@ -456,19 +570,30 @@ class TakeoutParser:
             if not title or title == url:
                 title = None
             
-            channel = None
+            channel = channel_id = None
             subtitles = record.get('subtitles')
             if isinstance(subtitles, list) and subtitles and isinstance(subtitles[0], dict):
                 channel = subtitles[0].get('name')
-            
+                channel_url = subtitles[0].get('url')  # optional
+                channel_match = (re.search(r'/channel/([^"/?]+)', channel_url)
+                                 if isinstance(channel_url, str) else None)
+                channel_id = channel_match.group(1) if channel_match else None
+
+            details = record.get('details')  # optional: present on ads
+            is_ad = isinstance(details, list) and any(
+                isinstance(d, dict) and d.get('name') == 'From Google Ads' for d in details)
+
             videos.append(TakeoutVideo(
                 video_id=video_id,
                 added_at=added_at,
                 title=title,
                 channel=channel,
-                playlist_name="History"
+                playlist_name="History",
+                channel_id=channel_id,
+                is_ad=is_ad,
             ))
-        
+
+        self._record_history_skips(skipped)
         return videos
     
     def _load_video_metadata(self, metadata_path: Path) -> None:

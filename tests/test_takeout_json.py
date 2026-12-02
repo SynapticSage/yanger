@@ -18,6 +18,7 @@ import zipfile
 from datetime import timedelta
 
 from yanger.takeout import TakeoutParser
+from test_takeout_import import watch_row  # real-shape watch-history.html row
 
 VID_A = "dQw4w9WgXcQ"
 VID_B = "abcdefghijk"
@@ -135,8 +136,7 @@ def test_directory_flow_prefers_json_over_html(tmp_path):
 def test_directory_flow_falls_back_to_html(tmp_path):
     history = tmp_path / "YouTube and YouTube Music" / "history"
     history.mkdir(parents=True)
-    (history / "watch-history.html").write_text(
-        f'<a href="https://www.youtube.com/watch?v={VID_HTML}">x</a>', encoding="utf-8")
+    (history / "watch-history.html").write_text(watch_row(VID_HTML, "x"), encoding="utf-8")
 
     playlists = TakeoutParser().process_path(tmp_path)
 

@@ -391,10 +391,41 @@ def takeout(ctx, paths, merge, verbose):
                     
                     if verbose:
                         console.print(f"  ✓ {name}: {len(videos)} videos")
-                    
+
+                # Roadmap 4.1: every History watch is also a watch_events row, kept apart
+                # from the virtual playlist (--replace never deletes events).
+                if playlist.watches:
+                    # Dedupe key: watched-at truncated to seconds, so the HTML export
+                    # (seconds) and the JSON export (millis) store one row per watch.
+                    # ASSUMPTION, unchecked: Google truncates the JSON millis to get the
+                    # HTML seconds; if it rounds, an HTML import plus a JSON import of the
+                    # same history would duplicate about half of the events.
+                    stored = cache.add_watch_events([
+                        {
+                            'video_id': w.video_id,
+                            'watched_at': (w.added_at.replace(microsecond=0).isoformat()
+                                           if w.added_at else None),
+                            'title': w.title,
+                            'channel_title': w.channel,
+                            'channel_id': w.channel_id,
+                            'is_ad': w.is_ad,
+                        }
+                        for w in playlist.watches
+                    ])
+                    console.print(f"  Watch events: {stored['new']} new, "
+                                  f"{stored['existing']} already stored")
+                    if stored['no_watched_at']:
+                        console.print(f"[yellow]  {stored['no_watched_at']} watches without a "
+                                      f"parseable time (not stored as events)[/yellow]")
+
             except Exception as e:
                 console.print(f"  [red]✗ Failed to import {name}: {e}[/red]")
     
+    if parser.history_skipped:
+        color = 'red' if parser.history_skipped['unrecognized_row'] > 0 else 'yellow'
+        kinds = ", ".join(f"{k}={n}" for k, n in sorted(parser.history_skipped.items()))
+        console.print(f"[{color}]  History rows skipped: {kinds}[/{color}]")
+
     # Show summary
     console.print("\n[bold green]Import Complete![/bold green]")
     if imported_count > 0:
@@ -409,8 +440,8 @@ def takeout(ctx, paths, merge, verbose):
         console.print(f"  📌 Watch Later: {wl_count} videos")
     
     if 'History (Imported)' in all_playlists:
-        hist_count = len(all_playlists['History (Imported)'].videos)
-        console.print(f"  📜 History: {hist_count} videos")
+        hist = all_playlists['History (Imported)']
+        console.print(f"  📜 History: {len(hist.videos)} videos ({len(hist.watches)} watches)")
     
     console.print("\n[dim]Virtual playlists are now available in yanger.[/dim]")
     console.print("[dim]You can copy videos from these to your YouTube playlists.[/dim]")

@@ -59,13 +59,19 @@ def test_parse_playlist_csv_skips_invalid_and_empty_ids():
     assert videos[0].added_at is None
 
 
+def watch_row(video_id, title="Video", stamp="Jan 15, 2024, 12:00:00 PM EST"):
+    """One watch-history.html record in Takeout's real markup (an outer-cell div whose
+    body cell holds the watch link and the watched-at stamp)."""
+    return ('<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp"><div class="mdl-grid">'
+            '<div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">'
+            f'Watched <a href="https://www.youtube.com/watch?v={video_id}">{title}</a>'
+            f'<br>{stamp}</div></div></div>')
+
+
 def test_parse_watch_history_dedupes_and_preserves_order():
     p = TakeoutParser()
-    html = f"""
-    <a href="https://www.youtube.com/watch?v={VALID}">Video</a>
-    <a href="https://www.youtube.com/watch?v={VALID}">Same video again</a>
-    <a href="https://www.youtube.com/watch?v={VALID2}">Other</a>
-    """
+    html = (watch_row(VALID, "Video") + watch_row(VALID, "Same video again")
+            + watch_row(VALID2, "Other"))
     videos = p._parse_watch_history_content(html)
     assert [v.video_id for v in videos] == [VALID, VALID2]      # deduped, order preserved
     assert all(v.playlist_name == "History" for v in videos)
