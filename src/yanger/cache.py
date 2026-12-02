@@ -113,7 +113,7 @@ def _migration_4_transcript_fts(conn) -> None:
     indexed), so a hit can link to the moment it was said. transcript_fts_state has one row
     per indexed video: fetched_at is the video_transcripts.fetched_at the rows were built
     from (a re-fetch changes it, which marks the video for re-indexing), and error is
-    'no_json' / 'bad_json' for a transcript that could not be indexed. DDL only: existing
+    'no_json' / 'bad_json' / 'no_segments' for a transcript that could not be indexed. DDL only: existing
     transcripts are indexed by the first search (index_pending_transcripts).
     """
     conn.execute(
@@ -1357,8 +1357,20 @@ class PersistentCache:
 
     @staticmethod
     def _write_segment_index(conn, video_id: str, fetched_at: Optional[str],
-                             segments: List[Tuple[float, str]], error: Optional[str]) -> None:
-        """Replace one video's FTS rows and state row (the caller commits)."""
+                             segments: List[Tuple[float, str]],
+                             error: Optional[str]) -> Optional[str]:
+        """Replace one video's FTS rows and state row; returns the error kind recorded.
+
+        The caller opened the write transaction with BEGIN IMMEDIATE and commits it: the
+        "rows may exist?" check below and the insert must be atomic against another writer
+        (another process, or a concurrent search's backfill), or both skip the DELETE and
+        the video's rows are duplicated for good. A SUCCESS transcript with no segments is
+        recorded as 'no_segments', so it is counted rather than silently unsearchable.
+        """
+        if not conn.in_transaction:
+            raise RuntimeError("_write_segment_index needs the caller's BEGIN IMMEDIATE")
+        if error is None and not segments:
+            error = 'no_segments'
         if conn.execute("SELECT 1 FROM transcript_fts_state WHERE video_id = ?",
                         (video_id,)).fetchone():
             # A full scan (video_id is not indexed in FTS5), so only when rows may exist:
@@ -1377,6 +1389,7 @@ class PersistentCache:
                 error = excluded.error,
                 indexed_at = CURRENT_TIMESTAMP
         """, (video_id, fetched_at, len(segments), error))
+        return error
 
     def index_transcript_segments(self, video_id: str,
                                   segments: List[Tuple[float, str]]) -> int:
@@ -1387,6 +1400,7 @@ class PersistentCache:
         """
         segments = list(segments)
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT fetched_at FROM video_transcripts WHERE video_id = ?",
                                (video_id,)).fetchone()
             self._write_segment_index(conn, video_id, row[0] if row else None, segments, None)
@@ -1398,25 +1412,35 @@ class PersistentCache:
 
         Pending means no state row (cached before v4, or the index write after the fetch
         failed) or a state row from an older fetch (a re-fetch whose index write failed).
-        A transcript without JSON ('no_json') or with JSON of the wrong shape ('bad_json')
-        gets a state row carrying that error, so it is not retried on every search but is
-        counted by search_transcript_segments. Returns
-        {'indexed', 'segments', 'no_json', 'bad_json'} for this call.
+        A transcript without JSON ('no_json'), with JSON of the wrong shape ('bad_json') or
+        with no segments ('no_segments') gets a state row carrying that error, so it is not
+        retried on every search but is counted by search_transcript_segments. Returns
+        {'indexed', 'segments', 'no_json', 'bad_json', 'no_segments'} for this call.
         """
-        counts = {'indexed': 0, 'segments': 0, 'no_json': 0, 'bad_json': 0}
+        counts = {'indexed': 0, 'segments': 0, 'no_json': 0, 'bad_json': 0,
+                  'no_segments': 0}
+        pending_from = """
+            FROM video_transcripts t
+            LEFT JOIN transcript_fts_state s ON s.video_id = t.video_id
+            WHERE t.fetch_status = 'SUCCESS'
+              AND (s.video_id IS NULL OR s.fetched_at IS NOT t.fetched_at)
+        """
         with self._connect() as conn:
-            pending = conn.execute("""
-                SELECT t.video_id, t.fetched_at FROM video_transcripts t
-                LEFT JOIN transcript_fts_state s ON s.video_id = t.video_id
-                WHERE t.fetch_status = 'SUCCESS'
-                  AND (s.video_id IS NULL OR s.fetched_at IS NOT t.fetched_at)
-            """).fetchall()
-            for video_id, fetched_at in pending:
+            pending = [video_id for (video_id,) in conn.execute(
+                "SELECT t.video_id " + pending_from).fetchall()]
+            for video_id in pending:
                 # One video's JSON at a time, and a commit per video: a first backfill of a
                 # large cache keeps memory flat and never holds the write lock for long.
-                (transcript_json,) = conn.execute(
-                    "SELECT transcript_json FROM video_transcripts WHERE video_id = ?",
-                    (video_id,)).fetchone()
+                # Re-read under the write lock: since the list was read, another writer may
+                # have indexed, re-fetched or cleared this video; then there is nothing to do.
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT t.fetched_at, t.transcript_json " + pending_from
+                    + " AND t.video_id = ?", (video_id,)).fetchone()
+                if row is None:
+                    conn.rollback()
+                    continue
+                fetched_at, transcript_json = row
                 segments: List[Tuple[float, str]] = []
                 error = None
                 if transcript_json is None:
@@ -1427,17 +1451,18 @@ class PersistentCache:
                     except (ValueError, KeyError, TypeError) as e:
                         logger.debug(f"Transcript JSON of {video_id} not indexable: {e!r}")
                         error = 'bad_json'
-                self._write_segment_index(conn, video_id, fetched_at, segments, error)
+                error = self._write_segment_index(conn, video_id, fetched_at, segments, error)
                 conn.commit()
                 if error:
                     counts[error] += 1
                 else:
                     counts['indexed'] += 1
                     counts['segments'] += len(segments)
-        if counts['no_json'] or counts['bad_json']:
+        if counts['no_json'] or counts['bad_json'] or counts['no_segments']:
             logger.warning(
                 f"Transcript index: {counts['no_json']} without JSON, {counts['bad_json']} "
-                f"with malformed JSON are not searchable ({counts['indexed']} indexed)")
+                f"with malformed JSON, {counts['no_segments']} with no segments are not "
+                f"searchable ({counts['indexed']} indexed)")
         return counts
 
     # Most segment hits returned per video, so one dense video cannot fill every result.
@@ -1457,35 +1482,41 @@ class PersistentCache:
         Indexes pending transcripts first. Returns {'hits': [{video_id, title, channel,
         snippet, start, url, language}], 'video_count', 'indexed_now', 'errors': {kind: n}};
         errors counts every SUCCESS transcript that is not searchable, on every call.
-        Raises ValueError on an empty query.
+        Raises ValueError on an empty query (NUL characters are dropped first: FTS5 cannot
+        parse them) and on a `limit` that is not a positive integer.
         """
+        query = query.replace("\x00", "")
         if not query.strip():
             raise ValueError("Empty search query")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit must be a positive integer, got {limit!r}")
         pending = self.index_pending_transcripts()
-        phrase = '"' + query.replace('"', '""') + '"'
-        params: List[Any] = [phrase]
+        params: Dict[str, Any] = {
+            'phrase': '"' + query.replace('"', '""') + '"',
+            'limit': limit,
+            'per_video': self.SEARCH_HITS_PER_VIDEO,
+        }
         scope = ""
         if playlist_id is not None:
             if playlist_id.startswith("virtual_"):
                 scope = ("AND f.video_id IN "
-                         "(SELECT video_id FROM virtual_videos WHERE playlist_id = ?)")
-                params.append(playlist_id.removeprefix("virtual_"))
+                         "(SELECT video_id FROM virtual_videos WHERE playlist_id = :scope_id)")
+                params['scope_id'] = playlist_id.removeprefix("virtual_")
             else:
-                scope = "AND f.video_id IN (SELECT id FROM videos WHERE playlist_id = ?)"
-                params.append(playlist_id)
-        params += [limit, self.SEARCH_HITS_PER_VIDEO]
+                scope = "AND f.video_id IN (SELECT id FROM videos WHERE playlist_id = :scope_id)"
+                params['scope_id'] = playlist_id
 
         # Stale rows (the transcript is no longer SUCCESS) are filtered inside `matched`,
-        # before the LIMIT, so they never take a result slot.
+        # before the LIMIT, so they never take a result slot. Ranking uses bm25 alone; the
+        # snippet (the costly part for a common word) is built only for the returned rows.
         sql = f"""
             WITH matched AS (
-                SELECT f.video_id AS video_id, f.start AS start,
-                       snippet(transcript_fts, 0, '**', '**', '…', 16) AS snippet,
+                SELECT f.rowid AS rid, f.video_id AS video_id, f.start AS start,
                        bm25(transcript_fts) AS score
                 FROM transcript_fts f
                 JOIN video_transcripts t
                   ON t.video_id = f.video_id AND t.fetch_status = 'SUCCESS'
-                WHERE transcript_fts MATCH ? {scope}
+                WHERE transcript_fts MATCH :phrase {scope}
             ),
             ranked AS (
                 SELECT *,
@@ -1495,9 +1526,13 @@ class PersistentCache:
             ),
             top_videos AS (
                 SELECT video_id, best FROM ranked WHERE rn = 1
-                ORDER BY best, video_id LIMIT ?
+                ORDER BY best, video_id LIMIT :limit
             )
-            SELECT r.video_id, r.start, r.snippet, t.language,
+            SELECT r.video_id, r.start,
+                   (SELECT snippet(transcript_fts, 0, '**', '**', '…', 16)
+                    FROM transcript_fts
+                    WHERE transcript_fts MATCH :phrase AND rowid = r.rid) AS snippet,
+                   t.language,
                    COALESCE(
                        (SELECT NULLIF(v.title, '') FROM videos v
                         WHERE v.id = r.video_id AND NULLIF(v.title, '') IS NOT NULL LIMIT 1),
@@ -1521,7 +1556,7 @@ class PersistentCache:
             FROM ranked r
             JOIN top_videos tv ON tv.video_id = r.video_id
             JOIN video_transcripts t ON t.video_id = r.video_id
-            WHERE r.rn <= ?
+            WHERE r.rn <= :per_video
             ORDER BY tv.best, r.video_id, r.rn
         """
         with self._connect() as conn:

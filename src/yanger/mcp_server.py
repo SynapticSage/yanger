@@ -2392,8 +2392,12 @@ class YangerMCPServer:
     async def _search_transcripts(self, args: dict[str, Any]) -> dict[str, Any]:
         """Full-text search of cached transcripts (FTS5, one hit per caption segment)."""
         query = args["query"]
-        playlist_id = args.get("playlist_id")
-        limit = args.get("limit", 10)
+        # Optional arguments: an empty playlist_id means all cached (as before 4.4), and a
+        # null limit the default. A bad limit is a ValueError from the cache, answered below.
+        playlist_id = args.get("playlist_id") or None
+        limit = args.get("limit")
+        if limit is None:
+            limit = 10
 
         def _search() -> dict[str, Any]:
             if not self.cache:

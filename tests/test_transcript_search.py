@@ -8,13 +8,14 @@ TUI :grep. No network: fetchers are fakes.
 """
 
 import sqlite3
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from textual.content import Content
 
-from yanger.app import YouTubeRangerApp
+from yanger.app import GREP_VIDEO_LIMIT, YouTubeRangerApp
 from yanger.cache import PersistentCache
 from yanger.core.transcript_fetcher import (
     TranscriptData, TranscriptFetcher, TranscriptSegment, fetch_and_cache_transcript,
@@ -145,6 +146,112 @@ def test_refetch_whose_index_write_failed_is_repaired_by_next_search(cache, monk
     assert cache.search_transcript_segments("old words")["hits"] == []
 
 
+def test_success_transcript_with_no_segments_is_counted(cache):
+    _cache_raw(cache, "textonly001", '{"segments": []}')
+    result = cache.search_transcript_segments("anything")
+    assert result["errors"] == {"no_segments": 1}
+    assert result["indexed_now"] == 0
+
+
+# ----- 3b. two writers on one cache (two processes, or two MCP calls) ----------------
+
+class _HookedConn:
+    """A real connection that runs `hook` once, right after the first execute whose SQL
+    contains `marker` (rows already fetched), to interleave another writer there."""
+
+    def __init__(self, conn, marker, hook):
+        self._conn, self._marker, self._hook, self._fired = conn, marker, hook, False
+
+    def execute(self, sql, *args):
+        cur = self._conn.execute(sql, *args)
+        if self._fired or self._marker not in sql:
+            return cur
+        self._fired = True
+        rows = cur.fetchall()
+        self._hook()
+        return SimpleNamespace(fetchall=lambda: rows,
+                               fetchone=lambda: rows[0] if rows else None)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __enter__(self):
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._conn.__exit__(*exc)
+
+
+def _hook_connect(monkeypatch, cache, marker, hook):
+    real = cache._connect
+    hooked = []
+
+    def connect():
+        conn = real()
+        if hooked:  # only the first connection is hooked
+            return conn
+        hooked.append(True)
+        return _HookedConn(conn, marker, hook)
+
+    monkeypatch.setattr(cache, "_connect", connect)
+
+
+def _fts_rows(cache, video_id):
+    with sqlite3.connect(cache.db_path) as conn:
+        return conn.execute("SELECT COUNT(*) FROM transcript_fts WHERE video_id = ?",
+                            (video_id,)).fetchone()[0]
+
+
+def test_two_writers_indexing_one_video_leave_no_duplicate_rows(tmp_path, cache, monkeypatch):
+    segments = [(0.0, "zebra crossing"), (4.0, "second line")]
+    _cache_raw(cache, "racevideo01", '{"segments": []}')
+    other = PersistentCache(cache_dir=tmp_path, auto_cleanup=False)
+    errors = []
+
+    def other_writer():
+        try:
+            other.index_transcript_segments("racevideo01", segments)
+        except Exception as e:  # surfaced by the assert below
+            errors.append(e)
+
+    thread = threading.Thread(target=other_writer)
+
+    def interleave():
+        # The other writer runs while this one sits between its "already indexed?" check
+        # and its insert. It must wait for this writer's transaction, not slip in.
+        thread.start()
+        thread.join(timeout=1.0)
+
+    _hook_connect(monkeypatch, cache, "FROM transcript_fts_state WHERE video_id", interleave)
+    cache.index_transcript_segments("racevideo01", segments)
+    thread.join()
+
+    assert errors == []
+    assert _fts_rows(cache, "racevideo01") == len(segments)
+    hits = cache.search_transcript_segments("zebra")["hits"]
+    assert [(h["video_id"], h["start"]) for h in hits] == [("racevideo01", 0.0)]
+
+
+def test_backfill_skips_a_video_another_writer_changed_meanwhile(tmp_path, cache, monkeypatch):
+    for vid in ("deletedvid1", "indexedvid1", "pendingvid1"):
+        _cache_raw(cache, vid, TranscriptFetcher.format_as_json(_data(vid, ["shared words"])))
+    other = PersistentCache(cache_dir=tmp_path, auto_cleanup=False)
+
+    def meanwhile():
+        # After the pending list is read: one row is cleared, another indexed elsewhere.
+        with sqlite3.connect(cache.db_path) as conn:
+            conn.execute("DELETE FROM video_transcripts WHERE video_id = 'deletedvid1'")
+        other.index_transcript_segments("indexedvid1", [(0.5, "shared words")])
+
+    _hook_connect(monkeypatch, cache, "LEFT JOIN transcript_fts_state", meanwhile)
+    counts = cache.index_pending_transcripts()
+
+    assert counts["indexed"] == 1  # pendingvid1 only
+    assert _fts_rows(cache, "indexedvid1") == 1
+    assert _fts_rows(cache, "deletedvid1") == 0
+
+
 # ----- 4. ranking, stemming, per-video cap -------------------------------------------
 
 def test_stemming_matches_inflections(cache):
@@ -260,16 +367,23 @@ def test_transcript_no_longer_success_is_not_returned(cache):
 # ----- 8. query syntax is inert ------------------------------------------------------
 
 @pytest.mark.parametrize("query", ['say "hi', "a-b", "this AND that", "wild*", "col:umn",
-                                   "NEAR(a b", "-", '"'])
+                                   "NEAR(a b", "-", '"', "say\x00hi"])
 def test_fts_syntax_in_query_does_not_raise(cache, query):
     _store(cache, "syntaxvid01", ["say hi to a b and this and that"])
     cache.search_transcript_segments(query)
 
 
-@pytest.mark.parametrize("query", ["", "   "])
+@pytest.mark.parametrize("query", ["", "   ", "\x00"])
 def test_empty_query_raises(cache, query):
     with pytest.raises(ValueError):
         cache.search_transcript_segments(query)
+
+
+@pytest.mark.parametrize("limit", [0, -1, 2.5, None, True, "3"])
+def test_limit_must_be_a_positive_integer(cache, limit):
+    _store(cache, "limitvideo1", ["we run"])
+    with pytest.raises(ValueError):
+        cache.search_transcript_segments("run", limit=limit)
 
 
 # ----- 9. MCP tool -------------------------------------------------------------------
@@ -305,6 +419,23 @@ async def test_mcp_search_transcripts_empty_query_is_an_error(server):
     assert "error" in result
 
 
+@pytest.mark.asyncio
+async def test_mcp_empty_playlist_id_searches_all_cached(server, cache):
+    _store(cache, "mcpvideo001", ["we run"])
+    result = await server._search_transcripts({"query": "run", "playlist_id": ""})
+    assert result["scope"] == "all_cached"
+    assert [h["video_id"] for h in result["results"]] == ["mcpvideo001"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_null_limit_uses_default_and_bad_limit_is_an_error(server, cache):
+    _store(cache, "mcpvideo001", ["we run"])
+    assert (await server._search_transcripts({"query": "run", "limit": None}))["count"] == 1
+    for limit in (-1, 0, 2.5):
+        result = await server._search_transcripts({"query": "run", "limit": limit})
+        assert "positive integer" in result["error"]
+
+
 # ----- 10. TUI :grep -----------------------------------------------------------------
 
 def _fake_app(cache):
@@ -330,6 +461,19 @@ async def test_grep_shows_hits_in_mmss_form(cache):
     lines = _plain(msg).splitlines()
     assert "01:05  My [b]Title[/b]: [Music] so we **run**" in lines
     assert "02:10  My [b]Title[/b]: a [/] b **run**" in lines
+
+
+async def test_grep_keeps_one_line_per_hit_and_few_videos(cache):
+    _store(cache, "grepvideo01", ["line one\nline two run\nline three"])
+    for i in range(2, 9):  # longer captions, so bm25 ranks grepvideo01 first
+        _store(cache, f"grepvideo{i:02d}",
+               ["a much longer caption in which we run on past every other caption"])
+    app = _fake_app(cache)
+    await YouTubeRangerApp.grep_transcripts(app, "run")
+    lines = _plain(app.toasts[-1][0]).splitlines()
+    assert "00:00  grepvideo01: line one line two **run** line three" in lines
+    assert lines[0] == f"{GREP_VIDEO_LIMIT} transcript hits in {GREP_VIDEO_LIMIT} videos"
+    assert GREP_VIDEO_LIMIT < 8
 
 
 async def test_grep_no_match(cache):

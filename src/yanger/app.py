@@ -123,6 +123,10 @@ def _key_token(event: events.Key) -> str:
     return event.key
 
 
+# Videos listed by :grep (each up to SEARCH_HITS_PER_VIDEO hits), so its toast stays short.
+GREP_VIDEO_LIMIT = 5
+
+
 class YouTubeRangerApp(App):
     """Main application class for YouTube Ranger."""
     
@@ -2418,17 +2422,18 @@ class YouTubeRangerApp(App):
             self._notify_status("Usage: :grep <text>", error=True)
             return
         try:
-            found = await asyncio.to_thread(
-                self._cache.search_transcript_segments, query, None, 10)
-        except sqlite3.Error as e:
+            found = await asyncio.to_thread(self._cache.search_transcript_segments,
+                                            query, None, GREP_VIDEO_LIMIT)
+        except (sqlite3.Error, ValueError) as e:  # ValueError: a query of only NULs
             logger.error(f"Transcript search failed: {e}")
             self._notify_status(f"Transcript search failed: {escape_markup(str(e))}",
                                 error=True)
             return
-        # Toasts parse markup, so every '[' in transcript text and titles is escaped:
-        # escape_markup skips tags that start with a capital, and Textual drops '[Music]'.
+        # One toast line per hit: newlines inside a caption are flattened. Toasts parse
+        # markup, so every '[' in transcript text and titles is escaped: escape_markup
+        # skips tags that start with a capital, and Textual drops '[Music]'.
         def literal(text: str) -> str:
-            return text.replace("[", "\\[")
+            return " ".join(text.split()).replace("[", "\\[")
 
         lines = []
         for hit in found["hits"]:
