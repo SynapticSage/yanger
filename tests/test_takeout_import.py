@@ -348,3 +348,17 @@ def test_sync_resume_partial_warns_it_blocks_the_wait(monkeypatch, tmp_path):
     assert result.exit_code == 0, result.output
     out = " ".join(result.output.split())
     assert "blocks import and the download wait" in out
+
+
+def test_sync_ctrl_c_while_waiting_prints_finish_later(monkeypatch, tmp_path):
+    """Ctrl+C during the wait: the routine reports 'interrupted' (the export
+    already exists), so sync explains how to finish from the email link."""
+    _sandbox_home(monkeypatch, tmp_path)
+    _fake_node(monkeypatch, {"status": "interrupted"})
+
+    result = CliRunner().invoke(cli, ["sync", "--download-dir", str(tmp_path / "dl")])
+
+    assert result.exit_code == 0, result.output
+    assert "you pressed Ctrl+C" in result.output
+    assert "Your Google data is ready" in result.output
+    assert "yanger takeout" in result.output

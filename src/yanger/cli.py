@@ -9,6 +9,7 @@ import sys
 import json
 import time
 import shutil
+import signal
 import logging
 import subprocess
 import urllib.request
@@ -595,7 +596,7 @@ def _latest_export_zips(downloads: Path) -> List[Path]:
               help='Where Takeout zips land (default: ~/.yanger/takeout-downloads).')
 @click.option('--start-chrome/--no-start-chrome', default=True,
               help='Launch Chrome with the debug port if not already running.')
-@click.option('--wait-minutes', default=20, show_default=True,
+@click.option('--wait-minutes', default=120, show_default=True,
               help='How long to watch for the export download (0 = configure only).')
 @click.option('--merge/--replace', default=True,
               help='Merge with existing virtual playlists when importing.')
@@ -681,7 +682,14 @@ def sync(ctx, debug_port, profile_dir, download_dir, start_chrome,
     ]
     if resume:
         cmd.append("--download-only")
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+    # Ctrl+C reaches the routine too. Ignore it here while the routine runs, so
+    # it can report where it stopped (aborted vs. interrupted) instead of us
+    # dying without its result. (Node resets inherited signal dispositions.)
+    previous_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+    finally:
+        signal.signal(signal.SIGINT, previous_sigint)
     result = _last_json_line(proc.stdout)
     status = result.get("status") if result else None
 
@@ -708,8 +716,9 @@ def sync(ctx, debug_port, profile_dir, download_dir, start_chrome,
     elif status == "configured":
         console.print("\n[green]Export request submitted.[/green]")
         _print_finish_later(downloads)
-    elif status == "timeout":
-        console.print("\n[yellow]Stopped waiting — the export wasn't ready in time.[/yellow]")
+    elif status in ("timeout", "interrupted"):
+        why = "you pressed Ctrl+C" if status == "interrupted" else "the export wasn't ready in time"
+        console.print(f"\n[yellow]Stopped waiting — {why}.[/yellow]")
         _print_finish_later(downloads)
     elif status == "aborted":
         console.print("\n[yellow]Aborted.[/yellow]")
