@@ -216,7 +216,6 @@ commands:
 
 ## Proposed
 
-- **(S1) Drop the `origin/claude/simple-rich-ui-8ZHYs` branch** (source: Decisions needed #1). A parallel, untested second UI (a 584-line `rich` menu) re-implements auth + loading independently of `app.py` — the exact untested-duplicate pattern behind prior Criticals; no documented need. The CLI + MCP already are the non-TUI surface. If accessibility/fallback ever becomes a real reported need, add a `--no-tui` mode over the existing CLI verbs (with tests), not a third UI. · needs-human
 - **(S2) Explicitly drop/defer low-fit vision features** (source: Decisions needed #2) so they stop reading as perpetual TODO: macros (`qa`/`@a`), plugin system, smart/auto playlists, playlist sharing, merge/split as a user op. They're large scope and off the app's actual momentum (TUI + MCP/LLM). · needs-human
 - **(S3) Reconcile the drifted `CLAUDE.md` vision with reality (or rewrite it)** (source: Decisions needed #3): it describes a `commands/`/`core/` package layout, `core/` classes, and `api_key` auth that don't exist, and `v`/`V`/`gr`/`gR`/`gs`/`H`/`L` keys that differ from the shipped keymap. · needs-human
 - **(S4) User-bindable keys for registry commands** (source: headline TUI invocation UX, marked optional): `keybindings:` → `:run <name>`. · needs-human
@@ -246,6 +245,7 @@ commands:
 Completed items land here (newest first) with the commit that shipped them. Full
 per-run detail lives in the gitignored `journal/`.
 
+- S1 retired (2026-12-01): branch origin/claude/simple-rich-ui-8ZHYs deleted by the user's decision (merge walk). Its one commit, f0de47e (an untested 584-line `rich` menu UI, src/yanger/simple_ui.py), was never merged.
 - **2.7 — MCP virtual-playlist ids agree between tools.** ✅ DONE (198e655). list_playlists and get_playlist show `virtual_<uuid>`; cache.get_virtual_videos strips the prefix, so every tool round-trips the id; new tests/test_mcp_virtual_transcripts.py runs against a real SQLite cache and fails on the old code.
 - S18 promoted to item 4.1 (2026-12-01): approved by the user.
 - S19 promoted to item 4.2 (2026-12-01): approved by the user.
