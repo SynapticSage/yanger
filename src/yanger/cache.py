@@ -837,10 +837,12 @@ class PersistentCache:
         Each event needs video_id, watched_at (UTC ISO seconds, or None), title,
         channel_title, channel_id and is_ad. A re-import is idempotent: an existing row
         is kept, and only its NULL title / channel / channel id are filled.
-        Returns {'new', 'existing', 'no_watched_at'}; an event without a watched_at time
-        cannot be keyed, so it is counted and not stored.
+        Returns {'new', 'existing', 'duplicate_in_batch', 'no_watched_at'}: existing counts
+        keys stored before this call, duplicate_in_batch repeats of a key within `events`
+        (merged into one row), and an event without a watched_at time cannot be keyed, so it
+        is counted and not stored.
         """
-        counts = {'new': 0, 'existing': 0, 'no_watched_at': 0}
+        counts = {'new': 0, 'existing': 0, 'duplicate_in_batch': 0, 'no_watched_at': 0}
         rows = []
         for e in events:
             if e['watched_at'] is None:
@@ -861,8 +863,10 @@ class PersistentCache:
             """, rows)
             after = conn.execute("SELECT COUNT(*) FROM watch_events").fetchone()[0]
             conn.commit()
+        keys = len({(r[0], r[1]) for r in rows})
         counts['new'] = after - before
-        counts['existing'] = len(rows) - counts['new']
+        counts['existing'] = keys - counts['new']
+        counts['duplicate_in_batch'] = len(rows) - keys
         return counts
 
     def get_virtual_playlists(self) -> List[Dict]:

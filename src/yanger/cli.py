@@ -308,7 +308,15 @@ def takeout(ctx, paths, merge, verbose):
     
     # Process all takeout paths
     all_playlists = parser.process_multiple(list(paths))
-    
+
+    # unrecognized_row = watch links outside any record the parser knows (layout drift):
+    # History is not fully read, so the run fails after importing what it could.
+    history_unread = parser.history_skipped['unrecognized_row']
+    if parser.history_skipped:
+        color = 'red' if history_unread > 0 else 'yellow'
+        kinds = ", ".join(f"{k}={n}" for k, n in sorted(parser.history_skipped.items()))
+        console.print(f"[{color}]  History rows skipped: {kinds}[/{color}]")
+
     if not all_playlists:
         console.print("[red]No YouTube data found in the provided takeout files.[/red]")
         sys.exit(1)
@@ -414,6 +422,9 @@ def takeout(ctx, paths, merge, verbose):
                     ])
                     console.print(f"  Watch events: {stored['new']} new, "
                                   f"{stored['existing']} already stored")
+                    if stored['duplicate_in_batch']:
+                        console.print(f"[yellow]  {stored['duplicate_in_batch']} repeated "
+                                      f"(same video, same second) merged into one event[/yellow]")
                     if stored['no_watched_at']:
                         console.print(f"[yellow]  {stored['no_watched_at']} watches without a "
                                       f"parseable time (not stored as events)[/yellow]")
@@ -421,11 +432,6 @@ def takeout(ctx, paths, merge, verbose):
             except Exception as e:
                 console.print(f"  [red]✗ Failed to import {name}: {e}[/red]")
     
-    if parser.history_skipped:
-        color = 'red' if parser.history_skipped['unrecognized_row'] > 0 else 'yellow'
-        kinds = ", ".join(f"{k}={n}" for k, n in sorted(parser.history_skipped.items()))
-        console.print(f"[{color}]  History rows skipped: {kinds}[/{color}]")
-
     # Show summary
     console.print("\n[bold green]Import Complete![/bold green]")
     if imported_count > 0:
@@ -449,6 +455,11 @@ def takeout(ctx, paths, merge, verbose):
     # Suggest running deduplication if needed
     if not merge:
         console.print("\n[dim]Tip: Run 'yanger dedupe-virtual' to remove any duplicate playlists.[/dim]")
+
+    if history_unread:
+        console.print(f"\n[red]Watch history only partly read: {history_unread} watch row(s) "
+                      f"in an unrecognized layout (unrecognized_row).[/red]")
+        sys.exit(1)
 
 
 # --- YouTube data sync (Puppeteer-assisted Takeout) -------------------------

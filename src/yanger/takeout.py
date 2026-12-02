@@ -38,6 +38,11 @@ _HTML_WATCH_HREF_RE = re.compile(r'href="[^"]*watch\?v=')
 _WATCH_ID_RE = re.compile(r'watch\?v=([a-zA-Z0-9_-]{11})(?![a-zA-Z0-9_-])')
 # Explicit zone table: dateutil resolves "EDT" only when the machine's own zone is US
 # Eastern (else it warns and returns a naive time). An unlisted zone counts as unparsed_time.
+# Premise, checked on a real export (2016-08 to 2025-08, export taken in August): Google
+# stamps every row with the export-time label, winter rows included (all "EDT"), and the
+# printed time is that label's fixed offset, not New York local time: rows read
+# "Mar 10, 2024, 2:xx AM EDT", an hour that does not exist in New York. So a fixed offset
+# per label is right, and an export taken in winter ("EST") gives the same UTC keys.
 _HTML_ZONE_OFFSETS = {
     'UTC': 0, 'GMT': 0, 'EST': -5, 'EDT': -4, 'CST': -6, 'CDT': -5, 'MST': -7, 'MDT': -6,
     'PST': -8, 'PDT': -7, 'AKST': -9, 'AKDT': -8, 'HST': -10,
@@ -46,7 +51,7 @@ _HTML_ZONE_OFFSETS = {
 
 def _parse_html_watch_time(stamp: str) -> Optional[datetime]:
     """'Aug 13, 2025, 7:50:23 PM EDT' -> aware UTC datetime, or None if unparseable."""
-    text = html.unescape(stamp).replace(' ', ' ').replace('\xa0', ' ').strip()
+    text = html.unescape(stamp).replace('\u202f', ' ').replace('\xa0', ' ').strip()
     body, _, zone = text.rpartition(' ')
     if zone not in _HTML_ZONE_OFFSETS:
         return None
@@ -61,8 +66,9 @@ def _parse_html_watch_time(stamp: str) -> Optional[datetime]:
 def _latest_per_video(watches: List['TakeoutVideo']) -> List['TakeoutVideo']:
     """One entry per video: the first in `watches` order (newest first, so its latest watch).
 
-    A None title / channel / channel_id is filled from a later (older) watch of the same
-    video. Entries are copies, so the watch events themselves stay as read.
+    A None title / channel / channel_id / added_at (an unparsed time) is filled from a later
+    (older) watch of the same video, so added_at is the newest parseable watch. Entries are
+    copies, so the watch events themselves stay as read.
     """
     latest: Dict[str, TakeoutVideo] = {}
     for w in watches:
@@ -70,7 +76,7 @@ def _latest_per_video(watches: List['TakeoutVideo']) -> List['TakeoutVideo']:
         if kept is None:
             latest[w.video_id] = dataclasses.replace(w)
             continue
-        for name in ('title', 'channel', 'channel_id'):
+        for name in ('title', 'channel', 'channel_id', 'added_at'):
             if getattr(kept, name) is None:
                 setattr(kept, name, getattr(w, name))
     return list(latest.values())
@@ -457,8 +463,9 @@ class TakeoutParser:
 
         added_at is the watched-at time in UTC; a rewatch is its own entry. A record whose
         first link is not a watch link (a viewed post, a visited page, a survey) is not a
-        watch and is skipped uncounted. Every other skip is counted by kind in
-        self.history_skipped.
+        watch and is skipped uncounted, unless it starts with "Watched" (e.g. a
+        tv.youtube.com watch): that is counted as no_video_id. Every other skip is counted by
+        kind in self.history_skipped.
         """
         watches: List[TakeoutVideo] = []
         skipped: collections.Counter = collections.Counter()
@@ -470,6 +477,8 @@ class TakeoutParser:
             body = body_match.group(1)
             anchor = _HTML_ANCHOR_RE.search(body)
             if not anchor or 'watch?v=' not in anchor.group(1):
+                if body.startswith('Watched'):
+                    skipped['no_video_id'] += 1
                 continue
             recognized += 1
             url = html.unescape(anchor.group(1))
@@ -529,7 +538,8 @@ class TakeoutParser:
         {"title": "Watched <title>", "titleUrl": ".../watch?v=<id>",
          "subtitles": [{"name": <channel>, "url": ".../channel/UC..."}],
          "details": [{"name": "From Google Ads"}], "time": "2024-01-15T12:00:00.123Z", ...}.
-        Records without a watch URL (searches, posts) are skipped. added_at is in UTC.
+        Records without a watch URL (searches, posts) are skipped uncounted; a watch without
+        a valid id is counted as no_video_id. added_at is in UTC.
         """
         try:
             records = json.loads(content)
@@ -548,6 +558,11 @@ class TakeoutParser:
             url = record.get('titleUrl')  # optional: absent on searches and some posts
             match = _WATCH_ID_RE.search(url) if isinstance(url, str) else None
             if not match or not self._is_valid_video_id(match.group(1)):
+                # A watch without a usable id is counted, as the HTML parser counts it.
+                title = record.get('title')  # optional
+                if ((isinstance(url, str) and 'watch?v=' in url)
+                        or (isinstance(title, str) and title.startswith('Watched'))):
+                    skipped['no_video_id'] += 1
                 continue
             video_id = match.group(1)
 

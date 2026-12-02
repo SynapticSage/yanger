@@ -8,7 +8,8 @@ Also pins the first clause of proposal S16: a merge-mode re-import backfills tit
 and added_at on History rows an older import left empty.
 
 The fixture is synthetic, written in the real Takeout markup (one outer-cell div per record,
-U+00A0 after "Watched", U+202F before AM/PM). Rows, newest first:
+U+00A0 after "Watched", U+202F before AM/PM, and, as in a real export, every row stamped
+with the export-time zone label, January rows included). Rows, newest first:
   R1 VID_A titled, channel   R2 ad VID_AD, two "Watched at" lines   R3 removed VID_R
   R4 rewatch of VID_A        R5 ad with an empty watch?v=           R6 a "Viewed" post
   R7 music.youtube.com VID_M R8 VID_T stamped with an unknown zone (XYZ)
@@ -33,7 +34,7 @@ CH_A = "UCaaaaaaaaaaaaaaaaaaaaaa"
 YT = "Takeout/YouTube and YouTube Music"
 HISTORY = "History (Imported)"
 A_LATEST = datetime(2025, 8, 13, 23, 50, 23, tzinfo=timezone.utc)    # 7:50:23 PM EDT
-A_REWATCH = datetime(2025, 1, 5, 14, 0, 0, tzinfo=timezone.utc)      # 9:00:00 AM EST
+A_REWATCH = datetime(2025, 1, 5, 14, 0, 0, tzinfo=timezone.utc)      # 10:00:00 AM EDT (fixed -4)
 
 
 def _events(content=FIXTURE):
@@ -181,12 +182,15 @@ def test_add_watch_events_is_idempotent_and_fills_gaps(tmp_path):
     dicts = _event_dicts(events)
     dicts[0]["channel_title"] = None                       # first import lacks A's channel
 
-    assert cache.add_watch_events(dicts) == {"new": 5, "existing": 0, "no_watched_at": 1}
-    assert cache.add_watch_events(dicts) == {"new": 0, "existing": 5, "no_watched_at": 1}
+    assert cache.add_watch_events(dicts) == {
+        "new": 5, "existing": 0, "duplicate_in_batch": 0, "no_watched_at": 1}
+    assert cache.add_watch_events(dicts) == {
+        "new": 0, "existing": 5, "duplicate_in_batch": 0, "no_watched_at": 1}
     assert _rows(cache.db_path, "SELECT COUNT(*) FROM watch_events") == [(5,)]
 
     richer = _event_dicts(events[:1])
-    assert cache.add_watch_events(richer) == {"new": 0, "existing": 1, "no_watched_at": 0}
+    assert cache.add_watch_events(richer) == {
+        "new": 0, "existing": 1, "duplicate_in_batch": 0, "no_watched_at": 0}
     assert _rows(cache.db_path,
                  f"SELECT channel_title, is_ad FROM watch_events WHERE video_id='{VID_A}' "
                  "AND watched_at='2025-08-13T23:50:23+00:00'") == [("Chan A", 0)]
@@ -268,3 +272,112 @@ def test_cli_merge_reimport_backfills_and_does_not_duplicate_events(monkeypatch,
     replaced = CliRunner().invoke(cli, ["takeout", "--replace", str(z)])
     assert replaced.exit_code == 0, replaced.output
     assert _rows(cache_dir / "cache.db", "SELECT COUNT(*) FROM watch_events") == [(5,)]
+
+
+# ----- review fixes -------------------------------------------------------------------
+
+def _cell(body):
+    """One synthetic record in the real Takeout markup."""
+    return ('<div class="outer-cell mdl-cell"><div class="mdl-grid">'
+            f'<div class="content-cell mdl-cell mdl-typography--body-1">{body}</div>'
+            '</div></div>')
+
+
+def _watch(video_id, stamp):
+    return _cell(f'Watched\xa0<a href="https://www.youtube.com/watch?v={video_id}">T</a>'
+                 f'<br>{stamp}')
+
+
+def test_winter_rows_use_the_fixed_offset_of_their_label():
+    # A real export stamps every row with the export-time label ("EDT" in winter too), as
+    # a fixed offset, not New York local time (see the note above _HTML_ZONE_OFFSETS).
+    _, [e] = _events(_watch(VID_A, 'Dec 14, 2022, 3:26:26\u202fPM EDT'))
+    assert e.added_at == datetime(2022, 12, 14, 19, 26, 26, tzinfo=timezone.utc)
+
+
+def test_watched_row_without_a_watch_link_is_counted():
+    p, events = _events(_cell('Watched\xa0<a href="https://tv.youtube.com/watch/abc">T</a>'
+                              '<br>Dec 14, 2022, 3:26:26\u202fPM EDT')
+                        + _cell('Viewed\xa0<a href="https://www.youtube.com/post/x">P</a>'
+                                '<br>Dec 14, 2022, 3:00:00\u202fPM EDT'))
+    assert events == []
+    assert p.history_skipped == {"no_video_id": 1}      # the "Viewed" post stays uncounted
+
+
+def test_json_record_with_a_bad_watch_id_is_counted():
+    p = TakeoutParser()
+    records = [{"title": "Watched x", "titleUrl": "https://www.youtube.com/watch?v=",
+                "time": "2025-08-13T23:50:23Z"},
+               {"title": "Searched for x", "titleUrl": "https://www.youtube.com/results?q=x",
+                "time": "2025-08-13T23:50:23Z"}]
+    assert p._parse_watch_history_json_events_content(json.dumps(records)) == []
+    assert p.history_skipped == {"no_video_id": 1}      # the search stays uncounted
+
+
+def test_history_row_falls_back_to_the_newest_parseable_watch():
+    p = TakeoutParser()
+    content = (_watch(VID_A, 'Aug 13, 2025, 7:50:23\u202fPM CEST')
+               + _watch(VID_A, 'Aug 12, 2025, 7:50:23\u202fPM EDT'))
+    hist = p._history_playlist(p._parse_watch_history_events_content(content))
+    assert [v.added_at for v in hist.videos] == [datetime(2025, 8, 12, 23, 50, 23, tzinfo=timezone.utc)]
+    assert p.history_skipped == {"unparsed_time": 1}
+
+
+def test_add_watch_events_counts_in_batch_key_collisions(tmp_path):
+    cache = PersistentCache(cache_dir=tmp_path, auto_cleanup=False)
+    _, events = _events()
+    twice = _event_dicts(events[:1]) * 2
+    assert cache.add_watch_events(twice) == {
+        "new": 1, "existing": 0, "duplicate_in_batch": 1, "no_watched_at": 0}
+    assert cache.add_watch_events(twice) == {
+        "new": 0, "existing": 1, "duplicate_in_batch": 1, "no_watched_at": 0}
+
+
+def test_cli_reports_a_repeated_row_as_a_duplicate_not_as_stored(monkeypatch, tmp_path):
+    monkeypatch.setenv("YANGER_CACHE_DIR", str(tmp_path / "cache"))
+    row = _watch(VID_A, 'Aug 13, 2025, 7:50:23\u202fPM EDT')
+    z = _zip(tmp_path / "t.zip", {f"{YT}/history/watch-history.html": row + row})
+    result = CliRunner().invoke(cli, ["takeout", str(z)])
+    assert result.exit_code == 0, result.output
+    assert "1 new, 0 already stored" in result.output
+    assert "1 repeated" in result.output
+
+
+def test_cli_stores_json_history_as_watch_events(monkeypatch, tmp_path):
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("YANGER_CACHE_DIR", str(cache_dir))
+    records = [
+        {"title": "Watched Title & A", "titleUrl": f"https://www.youtube.com/watch?v={VID_A}",
+         "subtitles": [{"name": "Chan A", "url": f"https://www.youtube.com/channel/{CH_A}"}],
+         "time": "2025-08-13T23:50:23.456Z"},
+        {"title": "Watched Title & A", "titleUrl": f"https://www.youtube.com/watch?v={VID_A}",
+         "time": "2025-01-05T14:00:00Z"},
+    ]
+    z = _zip(tmp_path / "t.zip", {f"{YT}/history/watch-history.json": json.dumps(records)})
+
+    result = CliRunner().invoke(cli, ["takeout", str(z)])
+
+    assert result.exit_code == 0, result.output
+    assert _rows(cache_dir / "cache.db",
+                 "SELECT video_id, watched_at, title, channel_title, channel_id FROM watch_events "
+                 "ORDER BY watched_at DESC") == [
+        (VID_A, "2025-08-13T23:50:23+00:00", "Title & A", "Chan A", CH_A),
+        (VID_A, "2025-01-05T14:00:00+00:00", "Title & A", None, None)]
+    assert _history_rows(cache_dir)[VID_A] == (
+        "Title & A", "Chan A", "2025-08-13T23:50:23.456000+00:00")
+
+
+def test_cli_fails_when_history_rows_are_unrecognized(monkeypatch, tmp_path):
+    monkeypatch.setenv("YANGER_CACHE_DIR", str(tmp_path / "cache"))
+    drifted = FIXTURE.replace("mdl-typography--body-1", "mdl-typography--body-2")
+    csv = "Video ID,Playlist Video Creation Timestamp\nvidW0000009,2025-08-13T23:50:23+00:00\n"
+    z = _zip(tmp_path / "t.zip", {f"{YT}/history/watch-history.html": drifted,
+                                  f"{YT}/playlists/Watch later-videos.csv": csv})
+    result = CliRunner().invoke(cli, ["takeout", str(z)])
+    assert result.exit_code != 0, result.output
+    assert "unrecognized_row=7" in result.output
+
+    only_history = _zip(tmp_path / "h.zip", {f"{YT}/history/watch-history.html": drifted})
+    result = CliRunner().invoke(cli, ["takeout", str(only_history)])
+    assert result.exit_code != 0, result.output
+    assert "unrecognized_row=7" in result.output
