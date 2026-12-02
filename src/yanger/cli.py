@@ -953,6 +953,36 @@ def dedupe_virtual(dry_run, verbose):
         sys.exit(1)
 
 
+@cli.command(name='import-transcripts')
+@click.argument('data_dir', type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option('--overwrite', is_flag=True,
+              help='Replace cache rows that differ from the files (a different transcript, '
+                   'or NOT_AVAILABLE).')
+def import_transcripts(data_dir: Path, overwrite: bool):
+    """Rebuild transcript rows in the cache from DATA_DIR (roadmap 4.10).
+
+    Reads DATA_DIR/manifest.jsonl and DATA_DIR/transcripts/<id>.json, as written by
+    scripts/daily-transcripts/export_new.py, and writes each transcript plus its
+    full-text index into the cache ($YANGER_CACHE_DIR or ~/.cache/yanger). A manifest
+    source of null means the cache did not record whether the api or yt-dlp fetched it.
+    Exits 1 if any row conflicts or any file or manifest line is missing or damaged.
+    """
+    cache = PersistentCache(auto_cleanup=False)   # never expire playlists as a side effect
+    try:
+        counts, problems = cache.import_transcripts(data_dir, overwrite=overwrite)
+    except FileNotFoundError as e:
+        click.echo(f"Error: no manifest.jsonl in {data_dir}: {e}")
+        sys.exit(1)
+    click.echo(f"{cache.db_path}: " + ", ".join(f"{k} {n}" for k, n in counts.items()))
+    for ref, kind in problems:
+        click.echo(f"  {kind} {ref}")
+    if counts['conflict']:
+        click.echo("Conflicting rows were left as they are; rerun with --overwrite to "
+                   "replace them with the files.")
+    if any(counts[k] for k in PersistentCache.IMPORT_ERROR_KINDS):
+        sys.exit(1)
+
+
 @cli.command(name='fetch-metadata')
 @click.option('--playlist', '-p', help='Virtual playlist name to fetch metadata for')
 @click.option('--batch-size', '-b', default=50, help='Number of videos per API call (max 50)')

@@ -4,6 +4,7 @@ Provides persistent caching of playlist and video data using SQLite.
 """
 # Modified: 2025-08-08
 
+import hashlib
 import os
 import sqlite3
 import json
@@ -1584,6 +1585,183 @@ class PersistentCache:
             'indexed_now': pending['indexed'],
             'errors': errors,
         }
+
+    # --- Rebuildable data set: manifest and import (roadmap 4.10) ---
+
+    def transcript_manifest_rows(self) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+        """One manifest row per SUCCESS transcript with JSON, ordered by video_id.
+
+        Row keys, in order: video_id, title, channel, watched_at (ascending, ad impressions
+        excluded), transcript_sha256 (of transcript_json as UTF-8, i.e. of the exported
+        <id>.json), language, auto_generated, fetched_at (the video_transcripts column,
+        which the FTS staleness check compares), source. source is always None: the cache
+        does not record whether the api or yt-dlp fetched a transcript.
+        title / channel come from the most stable source first (latest watch event, then
+        imported playlists, then the 7-day playlist cache without its 'Untitled' /
+        'Unknown' placeholders), so a line does not change when a playlist cache expires.
+        Counts: {'rows', 'no_json': SUCCESS rows without JSON (left out, cannot be
+        rebuilt), 'bad_json': listed rows whose JSON is not a transcript (not searchable)}.
+        """
+        counts = {'rows': 0, 'no_json': 0, 'bad_json': 0}
+        with self._connect() as conn:
+            watched: Dict[str, List[str]] = {}
+            for video_id, watched_at in conn.execute(
+                    "SELECT video_id, watched_at FROM watch_events WHERE is_ad = 0 "
+                    "ORDER BY video_id, watched_at"):
+                watched.setdefault(video_id, []).append(watched_at)
+            counts['no_json'] = conn.execute(
+                "SELECT COUNT(*) FROM video_transcripts "
+                "WHERE fetch_status = 'SUCCESS' AND transcript_json IS NULL").fetchone()[0]
+            cursor = conn.execute("""
+                SELECT t.video_id,
+                       COALESCE(
+                           (SELECT w.title FROM watch_events w
+                            WHERE w.video_id = t.video_id AND NULLIF(w.title, '') IS NOT NULL
+                            ORDER BY w.watched_at DESC LIMIT 1),
+                           (SELECT vv.title FROM virtual_videos vv
+                            WHERE vv.video_id = t.video_id AND NULLIF(vv.title, '') IS NOT NULL
+                            ORDER BY vv.id LIMIT 1),
+                           (SELECT v.title FROM videos v
+                            WHERE v.id = t.video_id AND NULLIF(v.title, '') IS NOT NULL
+                              AND v.title != 'Untitled'
+                            ORDER BY v.playlist_item_id LIMIT 1)) AS title,
+                       COALESCE(
+                           (SELECT w.channel_title FROM watch_events w
+                            WHERE w.video_id = t.video_id
+                              AND NULLIF(w.channel_title, '') IS NOT NULL
+                            ORDER BY w.watched_at DESC LIMIT 1),
+                           (SELECT vv.channel_title FROM virtual_videos vv
+                            WHERE vv.video_id = t.video_id
+                              AND NULLIF(vv.channel_title, '') IS NOT NULL
+                            ORDER BY vv.id LIMIT 1),
+                           (SELECT v.channel_title FROM videos v
+                            WHERE v.id = t.video_id
+                              AND NULLIF(v.channel_title, '') IS NOT NULL
+                              AND v.channel_title != 'Unknown'
+                            ORDER BY v.playlist_item_id LIMIT 1)) AS channel,
+                       t.transcript_json, t.language, t.auto_generated, t.fetched_at
+                FROM video_transcripts t
+                WHERE t.fetch_status = 'SUCCESS' AND t.transcript_json IS NOT NULL
+                ORDER BY t.video_id
+            """)
+            rows = []
+            for (video_id, title, channel, transcript_json, language, auto_generated,
+                 fetched_at) in cursor:
+                try:
+                    _segments_from_json(transcript_json)
+                except (ValueError, KeyError, TypeError):
+                    counts['bad_json'] += 1
+                rows.append({
+                    'video_id': video_id,
+                    'title': title,
+                    'channel': channel,
+                    'watched_at': watched.get(video_id, []),   # no watch events: []
+                    'transcript_sha256': hashlib.sha256(
+                        transcript_json.encode('utf-8')).hexdigest(),
+                    'language': language,
+                    'auto_generated': bool(auto_generated),
+                    'fetched_at': fetched_at,
+                    'source': None,
+                })
+        counts['rows'] = len(rows)
+        return rows, counts
+
+    # Import outcomes that mean the data set was not fully rebuilt (the CLI exits 1).
+    IMPORT_ERROR_KINDS = ('conflict', 'missing_file', 'hash_mismatch', 'bad_manifest_line')
+
+    def import_transcripts(self, data_dir: Path, overwrite: bool = False
+                           ) -> Tuple[Dict[str, int], List[Tuple[str, str]]]:
+        """Rebuild transcript rows from data_dir/manifest.jsonl + data_dir/transcripts/<id>.json.
+
+        Per manifest row: the file must exist ('missing_file') and match the row's sha256
+        ('hash_mismatch'). An identical existing row is 'unchanged'. A differing SUCCESS or
+        a NOT_AVAILABLE row is a 'conflict' and stays untouched unless overwrite
+        ('overwritten'); no row, or a transient one should_refetch() would replace
+        (ERROR / IP_BLOCKED), is 'imported'. The row and its full-text index are written in
+        one transaction. A JSON that is not a transcript is still imported as it was (its
+        hash matched), with FTS error 'bad_json', and counted. A line that does not parse or
+        lacks a key is 'bad_manifest_line'; a transcripts/*.json the manifest does not list
+        is 'unlisted'. Valid rows are imported whatever else fails.
+        Returns ({kind: count} for every kind, [(video_id or 'line N', kind)] per problem).
+        Raises FileNotFoundError when the manifest is absent.
+        """
+        from .core.transcript_fetcher import TranscriptFetcher, should_refetch
+
+        data_dir = Path(data_dir)
+        lines = (data_dir / 'manifest.jsonl').read_text(encoding='utf-8').splitlines()
+        counts = {k: 0 for k in ('imported', 'overwritten', 'unchanged', 'conflict',
+                                 'missing_file', 'hash_mismatch', 'bad_json',
+                                 'bad_manifest_line', 'unlisted')}
+        problems: List[Tuple[str, str]] = []
+        listed = set()
+
+        def problem(ref: str, kind: str) -> None:
+            counts[kind] += 1
+            problems.append((ref, kind))
+
+        with self._connect() as conn:
+            for line_no, line in enumerate(lines, start=1):
+                try:
+                    row = json.loads(line)
+                    vid = row['video_id']
+                    expected = (row['transcript_sha256'], row['language'],
+                                bool(row['auto_generated']), row['fetched_at'])
+                except (ValueError, KeyError, TypeError):
+                    problem(f"line {line_no}", 'bad_manifest_line')
+                    continue
+                sha256, language, auto_generated, fetched_at = expected
+                listed.add(vid)
+                path = data_dir / 'transcripts' / f'{vid}.json'
+                if not path.is_file():
+                    problem(vid, 'missing_file')
+                    continue
+                body = path.read_bytes()
+                if hashlib.sha256(body).hexdigest() != sha256:
+                    problem(vid, 'hash_mismatch')
+                    continue
+                transcript_json = body.decode('utf-8')
+                try:
+                    segments = _segments_from_json(transcript_json)
+                    error = None
+                except (ValueError, KeyError, TypeError):
+                    segments, error = [], 'bad_json'
+
+                conn.execute("BEGIN IMMEDIATE")
+                old = conn.execute(
+                    "SELECT fetch_status, transcript_json, language, auto_generated "
+                    "FROM video_transcripts WHERE video_id = ?", (vid,)).fetchone()
+                if old is not None and old[0] == 'SUCCESS' and (old[1], old[2], bool(old[3])) \
+                        == (transcript_json, language, auto_generated):
+                    conn.rollback()
+                    counts['unchanged'] += 1
+                    continue
+                replaceable = old is None or should_refetch(old[0])
+                if not replaceable and not overwrite:
+                    conn.rollback()
+                    problem(vid, 'conflict')
+                    continue
+                text = None if error else TranscriptFetcher.compress_transcript(
+                    '\n'.join(t for _, t in segments))
+                conn.execute("""
+                    INSERT OR REPLACE INTO video_transcripts
+                    (video_id, transcript_text, transcript_json, language,
+                     fetched_at, auto_generated, fetch_status)
+                    VALUES (?, ?, ?, ?, ?, ?, 'SUCCESS')
+                """, (vid, text, transcript_json, language, fetched_at, auto_generated))
+                # Same transaction: an overwrite with an unchanged fetched_at would
+                # otherwise keep the old segments searchable.
+                self._write_segment_index(conn, vid, fetched_at, segments, error)
+                conn.commit()
+                counts['imported' if replaceable else 'overwritten'] += 1
+                if error:
+                    problem(vid, 'bad_json')
+
+        transcripts_dir = data_dir / 'transcripts'
+        if transcripts_dir.is_dir():
+            for path in sorted(transcripts_dir.glob('*.json')):
+                if path.stem not in listed:
+                    problem(path.stem, 'unlisted')
+        return counts, problems
 
 
 # Keep the old PlaylistCache for backwards compatibility during migration
