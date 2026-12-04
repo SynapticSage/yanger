@@ -383,6 +383,13 @@ class TestExportTranscript:
         assert (ok, error) == (True, None)
         assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["v1.txt"]
 
+    def test_failure_after_a_write_names_what_was_written(self, test_cache, tmp_path,
+                                                          sample_transcript_data):
+        self._cache_both(test_cache, "v1", sample_transcript_data)
+        (tmp_path / "out" / "v1.json").mkdir(parents=True)
+        ok, error = test_cache.export_transcript("v1", tmp_path / "out")
+        assert ok is False and "already wrote v1.txt" in error
+
 
 class TestClearTranscriptCache:
     """Test clear_transcript_cache method."""

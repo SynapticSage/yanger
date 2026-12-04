@@ -105,3 +105,23 @@ async def test_directory_markup_is_escaped(tmp_path):
     await YouTubeRangerApp.export_transcript(app)
     assert (out / f"{VID}.txt").exists()
     assert "\\[x]" in notes[-1][0]
+
+
+async def test_enabled_format_not_cached_is_named_in_the_toast(tmp_path):
+    out = tmp_path / "out"
+    app, notes = _app(_cache(tmp_path, transcript_json=None), out)
+    await YouTubeRangerApp.export_transcript(app)
+    assert sorted(p.name for p in out.iterdir()) == [f"{VID}.txt"]
+    msg, severity = notes[-1]
+    assert f"{VID}.txt" in msg and "JSON not cached" in msg
+    assert severity == "warning"
+
+
+async def test_partial_write_names_the_file_already_written(tmp_path):
+    out = tmp_path / "out"
+    (out / f"{VID}.json").mkdir(parents=True)        # the JSON write fails, after the txt
+    app, notes = _app(_cache(tmp_path), out)
+    await YouTubeRangerApp.export_transcript(app)
+    assert (out / f"{VID}.txt").is_file()
+    msg, severity = notes[-1]
+    assert severity == "error" and "Export failed" in msg and f"wrote {VID}.txt" in msg

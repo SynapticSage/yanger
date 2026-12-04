@@ -1290,8 +1290,9 @@ class PersistentCache:
             export_json: write <id>.json when the cached row has JSON
 
         Returns:
-            Tuple of (success, error_message)
+            Tuple of (success, error_message); a failure after a file was written names it
         """
+        written = []
         try:
             # Get transcript from cache
             transcript_data = self.get_transcript(video_id)
@@ -1308,6 +1309,7 @@ class PersistentCache:
                 txt_path = directory / f"{video_id}.txt"
                 with open(txt_path, 'w', encoding='utf-8') as f:
                     f.write(text)
+                written.append(txt_path.name)
                 logger.info(f"Exported transcript text to {txt_path}")
 
             # Export JSON
@@ -1320,8 +1322,9 @@ class PersistentCache:
             return True, None
 
         except Exception as e:
-            logger.error(f"Error exporting transcript for {video_id}: {e}")
-            return False, str(e)
+            error = f"{e} (already wrote {', '.join(written)})" if written else str(e)
+            logger.error(f"Error exporting transcript for {video_id}: {error}")
+            return False, error
 
     def get_transcript_status(self, video_id: str) -> Optional[str]:
         """Check if transcript is cached and get its status.
