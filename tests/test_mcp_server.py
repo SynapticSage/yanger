@@ -786,6 +786,20 @@ class TestTranscriptSearchTools:
         assert result["skipped_count"] == 2
         assert result["fetched_count"] == 0
 
+    @pytest.mark.asyncio
+    async def test_batch_fetch_transcripts_schema_lists_queue_arguments(self, mcp_server):
+        """Roadmap 4.7: order_by / filter / pin_channel are advertised, playlist order default."""
+        import mcp.types as t
+        handler = mcp_server.server.request_handlers[t.ListToolsRequest]
+        tools = (await handler(t.ListToolsRequest(method="tools/list"))).root.tools
+        props = next(x for x in tools if x.name == "batch_fetch_transcripts").inputSchema[
+            "properties"]
+        assert props["order_by"]["enum"] == ["playlist", "recent", "score"]
+        assert props["order_by"]["default"] == "playlist"
+        assert props["filter"]["items"]["enum"] == ["skip_shorts", "skip_music"]
+        assert props["filter"]["default"] == []
+        assert props["pin_channel"]["type"] == "string"
+
 
 class TestFabricIntegration:
     """Test Fabric integration tools."""

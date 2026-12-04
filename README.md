@@ -551,6 +551,7 @@ async def connect_yanger():
 | `search_videos` | Search across all playlists |
 | `get_transcript` | Fetch video transcript |
 | `search_transcripts` | Search within transcripts |
+| `batch_fetch_transcripts` | Fetch a playlist's missing transcripts, `limit` at a time; optional `order_by` / `filter` / `pin_channel` queue |
 | `query_table` | Query the `yanger table` tables (videos, watches, channels) from the cache; no auth, at most 500 rows |
 | `corpus_stats` | Videos by transcript status, coverage, fetch queue, failures by kind, watch-history totals |
 | `get_transcript_segment` | Cached caption segments of one video between two timestamps |
@@ -569,6 +570,17 @@ fetch failures are retried, not cached, so its notes point to the daily-transcri
 cached `ERROR: <message>` statuses all count as one `ERROR` kind). A
 transcript that is not cached is an error naming `get_transcript`. `get_video` has no stored
 analyses yet; they join it when roadmap 4.6 adds the analyses store.
+
+**Backfill queue (roadmap 4.7)**: `batch_fetch_transcripts` fetches in playlist order unless you
+opt in. `order_by: "recent"` puts the newest watch first; `"score"` ranks by recency (halves every
+90 days) + rewatches (capped at 5 watches) + channel affinity (watched videos of the channel), each
+0..1, from the watch history `yanger takeout` imports. `filter: ["skip_shorts", "skip_music"]`
+skips Shorts (cached duration <= 60 s, or `#shorts` in the title) and music (channel name ending
+in ` - Topic` or `VEVO`; YouTube's category is not cached). `pin_channel` fetches one channel first.
+Skipped videos are counted in the result's `queue.excluded`, never fetched; videos that cannot be
+judged (no cached duration: run `yanger fetch-metadata`; no channel) are kept and counted in
+`queue.unknown`, and `queue.warnings` says when watch history is empty or a pin matched nothing.
+The daily-transcripts job (`scripts/daily-transcripts/run.sh`) uses `score` with both filters.
 
 **Resources and prompts**: clients that browse MCP resources see `yanger://playlists`,
 `yanger://playlists/{id}`, `yanger://transcripts` and `yanger://transcripts/{video_id}`, and each
