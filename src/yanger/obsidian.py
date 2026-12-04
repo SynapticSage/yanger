@@ -12,6 +12,10 @@ Reads the cache only (no network): titles, channels and watch times through
 transcript_manifest_rows() (roadmap 4.10's "most stable source first" rule, watch times
 from roadmap 4.1's watch_events), plus one read for transcript JSON, duration and
 playlist membership.
+
+Duration and YouTube playlist membership live in the 7-day playlist cache, which
+cleanup_expired() empties. When the cache no longer knows them, a re-run keeps the
+values the note already has (counted as kept_from_note) instead of erasing them.
 """
 
 import contextlib
@@ -38,12 +42,14 @@ HISTORY_PLAYLIST_TITLE = 'History (Imported)'
 
 # Characters that break a file name or an Obsidian [[link]] on some platform.
 _UNSAFE_NAME = re.compile(r'[/\\:*?"<>|#^\[\]\x00-\x1f\x7f]')
-# Characters Obsidian would read as a tag, a link or HTML in body text.
-_MARKDOWN_SPECIAL = re.compile(r'([\\#\[\]<])')
+# Characters Obsidian would read as a tag, a link, HTML, a %% comment %%, an ==highlight==,
+# $math$, emphasis, code or ~~strikethrough~~ in body text.
+_MARKDOWN_SPECIAL = re.compile(r'([\\#\[\]<%=$*_`~])')
 
 COUNT_KEYS = ('written_new', 'updated', 'unchanged', 'skipped_bad_json', 'skipped_no_json',
-              'no_segments', 'no_watched_at', 'no_title', 'no_channel', 'no_duration',
-              'refused', 'write_errors', 'unparsed_notes', 'duplicate_notes')
+              'skipped_changed', 'no_segments', 'no_watched_at', 'no_title', 'no_channel',
+              'no_duration', 'kept_from_note', 'refused', 'write_errors', 'unparsed_notes',
+              'duplicate_notes')
 
 
 def paragraphs(segments: List[Tuple[float, str]]) -> List[Tuple[float, str]]:
@@ -126,9 +132,10 @@ def render_note(video_id: str, title: str, channel: Optional[str], watched_at: L
     return '\n'.join(lines)
 
 
-def _read_frontmatter_id(path: Path) -> Tuple[bool, Optional[str]]:
-    """(parsed, yanger_video_id) for a note. parsed is False when a leading '---' block
-    exists but cannot be read; a note without one is simply not yanger's."""
+def _read_frontmatter(path: Path) -> Tuple[bool, Optional[dict]]:
+    """(parsed, frontmatter) for a note; frontmatter is None unless it has a
+    yanger_video_id. parsed is False when a leading '---' block exists but cannot be
+    read; a note without one is simply not yanger's."""
     try:
         text = path.read_text(encoding='utf-8')
     except (OSError, UnicodeDecodeError):
@@ -146,39 +153,46 @@ def _read_frontmatter_id(path: Path) -> Tuple[bool, Optional[str]]:
         return True, None
     if not isinstance(data, dict):
         return False, None
-    video_id = data.get('yanger_video_id')   # absent: a note yanger does not own
-    return True, str(video_id) if video_id is not None else None
+    if data.get('yanger_video_id') is None:   # absent: a note yanger does not own
+        return True, None
+    return True, data
 
 
-def _scan(folder: Path, counts: Dict[str, int]) -> Tuple[Dict[str, Path], set]:
-    """Existing yanger notes by video id, and the name keys of every entry in folder."""
+def _scan(folder: Path, counts: Dict[str, int]) -> Tuple[Dict[str, Path], Dict[str, dict], set]:
+    """Existing yanger notes and their frontmatter by video id, and the name keys of
+    every entry in folder."""
     owned: Dict[str, Path] = {}
+    frontmatter: Dict[str, dict] = {}
     taken = set()
     if not folder.exists():
-        return owned, taken
+        return owned, frontmatter, taken
     entries = sorted(os.scandir(folder), key=lambda e: e.name)
     for entry in entries:
         taken.add(_name_key(entry.name))
         if (not entry.name.endswith('.md') or entry.is_symlink()
                 or not entry.is_file(follow_symlinks=False)):
             continue
-        parsed, video_id = _read_frontmatter_id(Path(entry.path))
+        parsed, data = _read_frontmatter(Path(entry.path))
         if not parsed:
             counts['unparsed_notes'] += 1
             logger.warning(f"Obsidian export: cannot read frontmatter of {entry.path}")
-        elif video_id is not None:
+        elif data is not None:
+            video_id = str(data['yanger_video_id'])
             if video_id in owned:
                 counts['duplicate_notes'] += 1
                 logger.warning(f"Obsidian export: {entry.path} repeats yanger_video_id "
                                f"{video_id} of {owned[video_id]}; left alone")
             else:
                 owned[video_id] = Path(entry.path)
-    return owned, taken
+                frontmatter[video_id] = data
+    return owned, frontmatter, taken
 
 
-def _cache_extras(cache) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, List[str]], int]:
-    """transcript JSON, first cached duration and playlist titles per video, and the
-    number of watch_events rows."""
+def _cache_extras(cache) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, List[str]],
+                                  set, int]:
+    """transcript JSON, first cached duration and playlist titles per video; the titles
+    of playlists whose membership the cache knows (a YouTube playlist with cached videos,
+    any imported playlist); and the number of watch_events rows."""
     transcripts: Dict[str, str] = {}
     durations: Dict[str, str] = {}
     playlists: Dict[str, set] = {}
@@ -201,9 +215,31 @@ def _cache_extras(cache) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, List
                 "JOIN virtual_playlists vp ON vp.id = vv.playlist_id "
                 "WHERE vp.is_active = 1 AND vp.title != ?", (HISTORY_PLAYLIST_TITLE,)):
             playlists.setdefault(video_id, set()).add(title)
+        known_playlists = {title for (title,) in conn.execute(
+            "SELECT p.title FROM playlists p WHERE EXISTS "
+            "(SELECT 1 FROM videos v WHERE v.playlist_id = p.id) "
+            "UNION SELECT title FROM virtual_playlists")}
         watch_events_total = conn.execute("SELECT COUNT(*) FROM watch_events").fetchone()[0]
     return (transcripts, durations,
-            {vid: sorted(titles) for vid, titles in playlists.items()}, watch_events_total)
+            {vid: sorted(titles) for vid, titles in playlists.items()}, known_playlists,
+            watch_events_total)
+
+
+def _keep_from_note(old: dict, duration: Optional[str], playlists: List[str],
+                    known_playlists: set) -> Tuple[Optional[str], List[str], bool]:
+    """duration and playlists with what the note already says added back where the cache
+    no longer knows: a duration it has lost, and playlists whose cache expired. Returns
+    (duration, playlists, kept_anything)."""
+    kept = False
+    if duration is None and isinstance(old.get('duration'), str):
+        duration, kept = old['duration'], True
+    old_playlists = old.get('playlists')
+    if isinstance(old_playlists, list):
+        unknown = {t for t in old_playlists
+                   if isinstance(t, str) and t not in known_playlists and t not in playlists}
+        if unknown:
+            playlists, kept = sorted(set(playlists) | unknown), True
+    return duration, playlists, kept
 
 
 def _contained(path: Path, folder: Path) -> bool:
@@ -224,11 +260,17 @@ def export_obsidian(cache, folder: Path) -> Dict[str, int]:
     rows, manifest_counts = cache.transcript_manifest_rows()
     counts['skipped_no_json'] = manifest_counts['no_json']
     counts['transcripts'] = len(rows)
-    transcripts, durations, playlists, counts['watch_events_total'] = _cache_extras(cache)
-    owned, taken = _scan(folder, counts)
+    (transcripts, durations, playlists, known_playlists,
+     counts['watch_events_total']) = _cache_extras(cache)
+    owned, frontmatter, taken = _scan(folder, counts)
 
     for row in rows:   # ordered by video_id, so the lower id gets the plain name
         video_id = row['video_id']
+        if video_id not in transcripts:   # deleted or re-fetched between the two reads
+            counts['skipped_changed'] += 1
+            logger.warning(f"Obsidian export: transcript of {video_id} changed during the "
+                           f"export; re-run to write its note")
+            continue
         try:
             paras = paragraphs(_segments_from_json(transcripts[video_id]))
         except (ValueError, KeyError, TypeError):
@@ -247,10 +289,15 @@ def export_obsidian(cache, folder: Path) -> Dict[str, int]:
         if not row['watched_at']:
             counts['no_watched_at'] += 1
         duration = durations.get(video_id)   # absent: not cached for this video
+        video_playlists = playlists.get(video_id, [])   # absent: in no cached playlist
+        if video_id in frontmatter:
+            duration, video_playlists, kept = _keep_from_note(
+                frontmatter[video_id], duration, video_playlists, known_playlists)
+            counts['kept_from_note'] += kept
         if duration is None:
             counts['no_duration'] += 1
         content = render_note(video_id, title, row['channel'], row['watched_at'], duration,
-                              row['language'], playlists.get(video_id, []), paras)
+                              row['language'], video_playlists, paras)
 
         path = owned.get(video_id)
         is_new = path is None

@@ -297,3 +297,86 @@ def test_json_export_still_works(cache, cache_dir, tmp_path):
     result = _run(cache_dir, "--format", "json", "--no-real", "-o", str(out))
     assert result.exit_code == 0, result.output
     assert "Virtual list" in out.read_text(encoding="utf-8")
+
+
+# ----- 11. review fixes ---------------------------------------------------------------
+
+def _expire_playlist_cache(cache):
+    with cache.db_connection() as conn:
+        conn.execute("UPDATE playlists SET cached_at = '2000-01-01T00:00:00'")
+        conn.commit()
+    assert cache.cleanup_expired() >= 1
+
+
+def test_expired_playlist_cache_keeps_duration_and_playlists(cache, cache_dir, vault):
+    _store(cache, VID_A, ["text"])
+    cache.add_watch_events([_event(VID_A, "2025-01-01T00:00:00+00:00", "Alpha", "C")])
+    cache.set_playlists([Playlist(id="PLreal", title="Real list")])
+    cache.set_videos("PLreal", [Video(id=VID_A, playlist_item_id="it1", title="Alpha",
+                                      channel_title="C", duration="PT1M5S")])
+    assert _obsidian(cache_dir, vault).exit_code == 0
+    note = vault / "Alpha.md"
+    before = note.read_text(encoding="utf-8")
+
+    _expire_playlist_cache(cache)
+    result = _obsidian(cache_dir, vault)
+
+    assert result.exit_code == 0, result.output
+    assert note.read_text(encoding="utf-8") == before
+    assert "1 unchanged" in result.output and "kept_from_note 1" in result.output
+
+
+def test_video_removed_from_a_cached_playlist_leaves_the_note(cache, cache_dir, vault):
+    _store(cache, VID_A, ["text"])
+    cache.add_watch_events([_event(VID_A, "2025-01-01T00:00:00+00:00", "Alpha", "C")])
+    cache.set_playlists([Playlist(id="PLreal", title="Real list")])
+    cache.set_videos("PLreal", [Video(id=VID_A, playlist_item_id="it1", title="Alpha",
+                                      channel_title="C")])
+    assert _obsidian(cache_dir, vault).exit_code == 0
+    assert _frontmatter(vault / "Alpha.md")["playlists"] == ["Real list"]
+
+    cache.set_videos("PLreal", [Video(id=VID_B, playlist_item_id="it2", title="Other",
+                                      channel_title="C")])
+    result = _obsidian(cache_dir, vault)
+
+    assert "1 updated" in result.output and "kept_from_note" not in result.output
+    assert _frontmatter(vault / "Alpha.md")["playlists"] == []
+
+
+def test_transcript_gone_between_reads_is_not_bad_json(cache, vault, monkeypatch):
+    _store(cache, VID_A, ["text"])
+    real_rows = cache.transcript_manifest_rows
+
+    def rows_then_delete():
+        result = real_rows()
+        with cache.db_connection() as conn:
+            conn.execute("DELETE FROM video_transcripts WHERE video_id = ?", (VID_A,))
+            conn.commit()
+        return result
+    monkeypatch.setattr(cache, "transcript_manifest_rows", rows_then_delete)
+
+    counts = export_obsidian(cache, vault)
+
+    assert counts["skipped_bad_json"] == 0 and counts["skipped_changed"] == 1
+
+
+def test_obsidian_syntax_is_escaped(cache, vault):
+    _store(cache, VID_A, ["%%hidden%% ==mark== costs $5 and $10 *a* _b_ `c` ~~d~~"])
+    export_obsidian(cache, vault)
+    body = (vault / f"{VID_A}.md").read_text(encoding="utf-8")
+    assert ("\\%\\%hidden\\%\\% \\=\\=mark\\=\\= costs \\$5 and \\$10 "
+            "\\*a\\* \\_b\\_ \\`c\\` \\~\\~d\\~\\~") in body
+
+
+@pytest.mark.parametrize("flag", ["--no-real", "--no-virtual"])
+def test_obsidian_rejects_playlist_filters(cache_dir, vault, flag):
+    result = _run(cache_dir, "--format", "obsidian", flag, "-o", str(vault))
+    assert result.exit_code == 2 and flag in result.output
+
+
+def test_obsidian_honours_verbose(cache_dir, vault, monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli_module, "setup_logging", lambda verbose=False: calls.append(verbose))
+    result = _run(cache_dir, "--format", "obsidian", "-v", "-o", str(vault))
+    assert result.exit_code == 0, result.output
+    assert calls[-1] is True       # the cli group calls it first with its own -v

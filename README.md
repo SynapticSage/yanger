@@ -335,9 +335,15 @@ Channel: [[Some Channel]]
 - **duration**: ISO 8601 as cached by a metadata fetch, else `null`.
 - **playlists**: titles of the cached YouTube playlists and active imported playlists
   that hold the video (not `History (Imported)`).
+- Duration and YouTube playlists come from the playlist cache, which expires after 7
+  days. When it no longer knows them, a re-run keeps what the note already says (a
+  duration, and playlists whose videos are no longer cached) and counts the note as
+  `kept_from_note`. A playlist the cache still holds drops from the note once the video
+  leaves it.
 - **Transcript**: captions merged into paragraphs (a break after a sentence once a
   paragraph runs 30 s, or at 60 s regardless), each starting with a link to that moment.
-  `#`, `[`, `]` and `<` are backslash-escaped so they do not become tags, links or HTML.
+  `` # [ ] < % = $ * _ ` ~ `` are backslash-escaped so they do not become tags, links,
+  HTML, `%%` comments, `==` highlights, `$` math, emphasis, code or strikethrough.
 - **File names** come from the title, with `/ \ : * ? " < > | # ^ [ ]` replaced, leading
   dots removed and at most 180 bytes. When the name is taken (compared ignoring case and
   Unicode normalization, as macOS does), the note is `<title> (<video id>).md`.
@@ -345,8 +351,10 @@ Channel: [[Some Channel]]
   note you renamed in Obsidian is still updated, and a note whose content did not change
   is not rewritten. Only the folder's top level is read, and nothing is written outside it.
 - The summary line counts new / updated / unchanged notes and lists every skipped or
-  missing-field count (e.g. `bad_json 1`, `no_duration 3`). It exits 1 when a note could
-  not be written.
+  missing-field count (e.g. `bad_json 1`, `no_duration 3`; `changed` is a transcript
+  deleted or re-fetched while the export ran, written on the next run). It exits 1 when a
+  note could not be written.
+- `--no-real` / `--no-virtual` do not apply and are refused; `-v` turns on debug logging.
 
 > **Warning:** yanger regenerates these notes. Anything you type inside one is
 > overwritten on the next export; keep your own notes in separate files that link to them.

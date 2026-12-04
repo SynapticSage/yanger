@@ -815,6 +815,12 @@ def export(format, output, include_virtual, include_real, verbose):
     from datetime import datetime
 
     if format == 'obsidian':
+        # The obsidian export reads every cached transcript; playlist filters do not apply.
+        for flag, kept in (('--no-real', include_real), ('--no-virtual', include_virtual)):
+            if not kept:
+                raise click.UsageError(f"{flag} does not apply to --format obsidian")
+        if verbose:
+            setup_logging(verbose=True)
         _export_obsidian(output)
         return
     
@@ -910,9 +916,9 @@ def _export_obsidian(output: Optional[str]) -> None:
                   f"{counts['updated']} updated, {counts['unchanged']} unchanged",
                   soft_wrap=True)
     problems = [f"{key.removeprefix('skipped_')} {counts[key]}" for key in (
-        'skipped_bad_json', 'skipped_no_json', 'no_segments', 'no_watched_at', 'no_title',
-        'no_channel', 'no_duration', 'refused', 'write_errors', 'unparsed_notes',
-        'duplicate_notes') if counts[key]]
+        'skipped_bad_json', 'skipped_no_json', 'skipped_changed', 'no_segments',
+        'no_watched_at', 'no_title', 'no_channel', 'no_duration', 'kept_from_note', 'refused',
+        'write_errors', 'unparsed_notes', 'duplicate_notes') if counts[key]]
     if problems:
         console.print(f"[yellow]Reported: {', '.join(problems)}[/yellow]", soft_wrap=True)
     if counts['no_watched_at'] and counts['watch_events_total'] == 0:
