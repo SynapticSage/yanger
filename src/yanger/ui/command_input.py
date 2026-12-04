@@ -14,6 +14,7 @@ from textual.widgets import Input, Static
 from textual import events
 from textual.suggester import Suggester
 
+from ..config import settable
 from ..keybindings import registry
 
 
@@ -65,6 +66,17 @@ class CommandSuggester(Suggester):
             for name in names:
                 if name.startswith(prefix) and name != prefix:
                     return value[:len(value) - len(prefix)] + name
+            return None
+
+        if cmd_name == "set" and len(parts) == 2:
+            # Complete the setting key (the first argument) while it is still being typed.
+            prefix = parts[1].lower()
+            if " " in prefix or value.endswith(" "):
+                return None
+            candidates = sorted(set(settable.SETTABLE) | set(settable.SECTIONS))
+            for key in candidates:
+                if key.startswith(prefix) and key != prefix:
+                    return value[:len(value) - len(parts[1])] + key
             return None
 
         # Find matching commands

@@ -36,6 +36,7 @@ from .ui.confirmation_modal import ConfirmationModal, ConfirmationResult
 from .ui.bulkedit_preview import BulkEditPreview, BulkEditConfirmed, BulkEditCancelled
 from .cache import PersistentCache
 from .keybindings import registry, KeySequenceMatcher, MatchResult, load_keybinding_overrides
+from .config import settable
 from .config.settings import load_settings, save_user_setting
 from .core.transcript_command import (
     build_command,
@@ -2372,34 +2373,29 @@ class YouTubeRangerApp(App):
             )
 
     def handle_set_command(self, args: List[str]) -> None:
-        """Handle `:set <key> <value>` - update in-memory settings and persist.
+        """`:set`: show or change a setting, in memory and in the user's config.yaml.
 
-        Wired keys: transcript_command, and commands.<name> (a bare-string custom command).
+        :set                         settings that differ from the built-in default
+        :set <section>               every setting in a section, e.g. transcripts.proxy
+        :set <key>                   one setting's value (a trailing ? is accepted)
+        :set <key> <value>           change it: the value is type-checked, and the reply
+                                     says when the change takes effect (config/settable.py)
+        :set commands.<name> "<t>"   a bare-string custom command
         """
-        if len(args) < 2:
-            self._notify_status(
-                'Usage: :set <key> <value>  e.g. :set transcript_command "summarize {url}"'
-                '  or  :set commands.<name> "<template>"',
-                error=True,
+        if not args:
+            self._show_settings(
+                settable.changed_keys(self.settings),
+                empty="All settings are at their built-in defaults. "
+                      f"List a section with :set <section>: {', '.join(settable.SECTIONS)}",
             )
             return
 
-        key = args[0]
-        value = " ".join(args[1:])  # parse_command already strips matched quotes
-
-        if key == "transcript_command":
-            self.settings.transcripts.transcript_command = value
-            # Also record as the runtime override so it takes precedence over an
-            # exported YANGER_TRANSCRIPT_COMMAND for the rest of this session.
-            self._transcript_command_override = value
-            try:
-                save_user_setting("transcript_command", value, self.config_dir)
-            except Exception as e:
-                logger.error(f"Failed to persist transcript_command: {e}")
-                self._notify_status(f"Set in memory, but failed to persist: {e}", error=True)
+        key = args[0].rstrip("?")
+        if key.lower().startswith("commands."):
+            if len(args) < 2:
+                self._notify_status('Usage: :set commands.<name> "<template>"', error=True)
                 return
-            self._notify_status("Set transcript_command (persisted to user config)")
-        elif key.lower().startswith("commands."):
+            value = " ".join(args[1:])  # parse_command already strips matched quotes
             name = key[len("commands."):].strip().lower()
             if not name or not value.strip():
                 self._notify_status('Usage: :set commands.<name> "<template>"', error=True)
@@ -2431,8 +2427,68 @@ class YouTubeRangerApp(App):
             if env_key := shadowing_env_var(name):
                 msg += f" (shadowed this session by {escape_markup(env_key)})"
             self._notify_status(msg)
-        else:
-            self._notify_status(f"Unknown setting: {key}", error=True)
+            return
+
+        if key.lower() in settable.SECTIONS:
+            self._show_settings(settable.keys_in(key.lower()))
+            return
+        try:
+            key = settable.resolve_key(key)
+            if len(args) == 1:
+                self._show_settings([key])
+                return
+            value = settable.parse_value(self.settings, key, " ".join(args[1:]))
+            if key == "ui.colorscheme":
+                self._check_colorscheme(value)
+        except settable.SettingError as e:
+            prefix = "Not set: " if len(args) > 1 else ""
+            self._notify_status(f"{prefix}{e}".replace("[", "\\["), error=True)
+            return
+
+        settable.set_value(self.settings, key, value)
+        if key == "transcripts.transcript_command":
+            # The runtime override beats an exported YANGER_TRANSCRIPT_COMMAND this session.
+            self._transcript_command_override = value
+        elif key == "ui.colorscheme":
+            self.theme = value if value != "default" else "textual-dark"
+        when = settable.SETTABLE[key]
+        shown = f"{key} = {settable.display(key, value)}"
+        try:
+            save_user_setting(key, value, self.config_dir)
+        except Exception as e:
+            logger.error(f"Failed to persist {key}: {e}")
+            self._notify_status(
+                f"Set {shown} in memory ({when}), but failed to save: {e}".replace("[", "\\["),
+                error=True,
+            )
+            return
+        msg = f"Set {shown}: {when}; saved to config.yaml"
+        if note := settable.env_note(key):
+            msg += f" (but {note})"
+        self._notify_status(msg.replace("[", "\\["))
+
+    def _check_colorscheme(self, name: str) -> None:
+        """Refuse a theme Textual does not have, rather than set a no-op."""
+        try:
+            available = self.available_themes
+        except AttributeError:  # Textual < 0.86 has no themes (see _apply_colorscheme)
+            raise settable.SettingError("this Textual version has no themes") from None
+        if name != "default" and name not in available:
+            raise settable.SettingError(
+                f"no theme {name!r}; available: default, {', '.join(sorted(available))}")
+
+    def _show_settings(self, keys: List[str], empty: str = "") -> None:
+        """List settings with their values, and any environment variable that changes one."""
+        if not keys:
+            self._notify_status(empty)
+            return
+        lines = []
+        for key in keys:
+            line = f"{key} = {settable.display(key, settable.get_value(self.settings, key))}"
+            if note := settable.env_note(key):
+                line += f"  ({note})"
+            lines.append(line)
+        self.notify("\n".join(lines).replace("[", "\\["), timeout=15)
 
     async def grep_transcripts(self, query: str) -> None:
         """`:grep <text>`: search all cached transcripts and list the hits in one toast."""

@@ -346,7 +346,8 @@ def save_user_setting(key: str, value: Any, config_dir: Optional[Path] = None) -
 
     Used by the runtime `:set` command so a one-off tweak doesn't rewrite every
     default. Known keys (e.g. transcript_command) are stored under their section
-    so they load back correctly. ``commands.<name>`` stores a bare-string template in
+    so they load back correctly, as is a dotted key (``transcripts.proxy.enabled``).
+    ``commands.<name>`` stores a bare-string template in
     the ``commands:`` map; a long-form (mapping) entry is refused, never overwritten.
 
     Raises (and leaves the file untouched) when the existing config cannot be parsed.
@@ -381,6 +382,18 @@ def save_user_setting(key: str, value: Any, config_dir: Optional[Path] = None) -
         commands[name] = value
     elif section:
         data.setdefault(section, {})[key] = value
+    elif "." in key:
+        # A dotted settings key (`transcripts.proxy.enabled`) nests under its sections.
+        *path, name = key.split(".")
+        node = data
+        for part in path:
+            child = node.get(part)
+            if child is None:
+                child = node[part] = {}
+            elif not isinstance(child, dict):
+                raise ValueError(f"config.yaml '{part}:' is not a mapping; fix it by hand")
+            node = child
+        node[name] = value
     else:
         data[key] = value
 

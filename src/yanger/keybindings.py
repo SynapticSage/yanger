@@ -357,10 +357,12 @@ class KeybindingRegistry:
 
         self.register_command(
             "set",
-            "Set and persist a config value (e.g. transcript_command)",
-            ":set <key> <value>",
+            "Show or change a setting (typed, saved to config.yaml; Tab completes keys)",
+            ":set [<section>|<key> [<value>]]",
             [
-                ':set transcript_command "summarize {url}"',
+                ":set",
+                ":set transcripts.proxy",
+                ":set transcripts.auto_fetch true",
                 ':set transcript_command "yeet {url} | fabric -sp summarize"',
             ]
         )

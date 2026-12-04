@@ -147,13 +147,29 @@ Press `:` for tab-completed commands:
 :bulkedit [--dry-run]    # Bulk edit in external editor
 :transcript              # Run your transcript command on the current video
 :run <name>              # Run a configured custom command on current/marked videos
-:set <key> <value>       # Set & persist a config value (e.g. transcript_command)
+:set [<section>|<key>]  # Show settings: changed ones, a section, or one key
+:set <key> <value>       # Change a setting now and save it (Tab completes keys)
 :set commands.<name> "<template>"   # Add/replace a per-video custom command, persisted
 ```
 
 ## ⚙️ Configuration
 
 Configuration: `~/.config/yanger/config.yaml`
+
+Change settings from inside the app with `:set`, ranger-style. Values are type-checked,
+saved to `config.yaml`, and the reply says when the change takes effect (now, at the next
+start, or when the MCP server restarts). Passwords are masked when shown.
+
+```vim
+:set                                  " settings that differ from the defaults
+:set transcripts.proxy                " every setting in a section
+:set transcripts.languages en,de      " lists: comma- or space-separated
+:set cache.auto_fetch_batch_size 30   " numbers are range-checked (1-50 here)
+:set ui.colorscheme nord              " any Textual theme; applies at once
+```
+
+Some keys in the file below are not read by yanger yet (for example `cache.ttl_days` and
+`transcripts.store_in_db`); `:set` refuses those rather than pretend to change them.
 
 ```yaml
 cache:
