@@ -53,6 +53,11 @@ dev = [
     "mypy>=1.5.0",
     "types-PyYAML",
     "types-python-dateutil",
+    "pyarrow>=15",  # so the .parquet writer is tested in the dev suite
+]
+# `yanger table -o x.parquet` (roadmap 4.2)
+parquet = [
+    "pyarrow>=15",
 ]
 mcp = [
     "mcp>=1.0.0",

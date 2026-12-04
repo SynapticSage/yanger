@@ -89,6 +89,7 @@ from .operation_history import (
     DeleteVideosOperation,
 )
 from .statistics import PlaylistAnalyzer
+from . import table_views
 
 
 logger = logging.getLogger(__name__)
@@ -111,6 +112,15 @@ FABRIC_BATCH_CONCURRENCY = 4
 # (per-video mode is N sequential subprocesses x the capture timeout).
 CUSTOM_COMMAND_MAX_VIDEOS = 5
 CUSTOM_COMMAND_MAX_OUTPUT_CHARS = 20000  # default per-stream (stdout/stderr) truncation
+
+# query_table (roadmap 4.2): rows per call (larger limits are clamped), characters per text
+# cell, characters of row JSON per response (rows past it are left out), and a deadline after
+# which the query is interrupted.
+QUERY_TABLE_DEFAULT_ROWS = 50
+QUERY_TABLE_MAX_ROWS = 500
+QUERY_TABLE_MAX_CELL_CHARS = 2000
+QUERY_TABLE_MAX_RESPONSE_CHARS = 50000
+QUERY_TABLE_DEADLINE_S = 10
 
 # The one-field form an elicitation-capable client shows before a gated action. Requiring the box
 # to be ticked (on top of the client's "accept") makes an empty or partial answer a refusal.
@@ -625,6 +635,51 @@ class YangerMCPServer:
                     },
                 ),
                 Tool(
+                    name="query_table",
+                    description="Query flat tables of what the user watches, read from the "
+                                "local cache (no auth, no network): videos (one row per "
+                                "video), watches (one row per watch) or channels. Ad "
+                                "impressions are excluded. The same tables as `yanger table`. "
+                                f"At most {QUERY_TABLE_MAX_ROWS} rows; text cells over "
+                                f"{QUERY_TABLE_MAX_CELL_CHARS} characters are cut (use "
+                                "get_transcript for a full transcript). warnings says when "
+                                "watch history has not been imported.",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "table": {
+                                "type": "string",
+                                "enum": list(table_views.TABLES),
+                                "description": "Which table",
+                            },
+                            "columns": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Columns to return. Names starting with '+' "
+                                               "are added to the defaults (e.g. ['+duration', "
+                                               "'+transcript']); plain names replace them. "
+                                               "An unknown name's error lists the columns.",
+                            },
+                            "where": {
+                                "type": "string",
+                                "description": "SQL expression over the table's columns, "
+                                               "e.g. \"watch_count >= 2\". No subqueries.",
+                            },
+                            "sort": {
+                                "type": "string",
+                                "description": "'column [asc|desc]', comma-separated",
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": f"Maximum rows (at most {QUERY_TABLE_MAX_ROWS})",
+                                "default": QUERY_TABLE_DEFAULT_ROWS,
+                            },
+                        },
+                        "required": ["table"],
+                    },
+                ),
+                Tool(
                     name="batch_fetch_transcripts",
                     description="Fetch transcripts for a playlist's videos in playlist order "
                                 "(imported History: newest watched first), resuming where earlier "
@@ -785,6 +840,7 @@ class YangerMCPServer:
             "get_transcript", "search_transcripts", "batch_fetch_transcripts",
             "fabric_analyze", "list_fabric_patterns", "fabric_analyze_batch",
             "run_custom_command",  # runs shell on video ids; never calls the YouTube API
+            "query_table",  # reads the local cache only
         ]
 
         if name not in no_auth_tools:
@@ -820,6 +876,7 @@ class YangerMCPServer:
             "copy_videos": self._copy_videos,
             "search_transcripts": self._search_transcripts,
             "batch_fetch_transcripts": self._batch_fetch_transcripts,
+            "query_table": self._query_table,
 
             # Fabric Integration
             "fabric_analyze": self._fabric_analyze,
@@ -2411,6 +2468,70 @@ class YangerMCPServer:
             "errors": found["errors"],
             "indexed_now": found["indexed_now"],
         }
+
+    async def _query_table(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Rows of a roadmap-4.2 table view, from the cache only (never authenticates)."""
+        table = args["table"]
+        limit = args.get("limit")
+        if limit is None:
+            limit = QUERY_TABLE_DEFAULT_ROWS
+        # SQLite reads LIMIT -N as no limit, so a bad limit must never reach the query.
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            return {"error": "bad_query", "message": f"limit must be an integer >= 1, got {limit!r}"}
+        limit_clamped = limit > QUERY_TABLE_MAX_ROWS
+        limit = min(limit, QUERY_TABLE_MAX_ROWS)
+        columns = args.get("columns") or None
+        if columns is not None and (not isinstance(columns, list)
+                                    or not all(isinstance(c, str) for c in columns)):
+            return {"error": "bad_query", "message": "columns must be an array of strings"}
+
+        cache = await asyncio.to_thread(self._resource_cache)
+        try:
+            # One extra row tells whether the limit cut the result.
+            result = await asyncio.to_thread(
+                table_views.query_table, cache.db_path, table, columns,
+                args.get("where"), args.get("sort"), limit + 1, QUERY_TABLE_DEADLINE_S)
+        except table_views.TableQueryError as e:
+            return {"error": "bad_query", "message": str(e)}
+
+        truncated_reason = "limit" if len(result.rows) > limit else None
+        rows: list[dict[str, Any]] = []
+        truncated_cells = 0
+        used = 0
+        for raw in result.rows[:limit]:
+            row = {}
+            for col, value in zip(result.columns, raw):
+                if isinstance(value, str) and len(value) > QUERY_TABLE_MAX_CELL_CHARS:
+                    value = value[:QUERY_TABLE_MAX_CELL_CHARS]
+                    truncated_cells += 1
+                row[col] = value
+            size = len(json.dumps(row, default=str))
+            if rows and used + size > QUERY_TABLE_MAX_RESPONSE_CHARS:
+                truncated_reason = "response_chars"
+                break
+            used += size
+            rows.append(row)
+
+        response: dict[str, Any] = {
+            "table": table,
+            "columns": result.columns,
+            "rows": rows,
+            "count": len(rows),
+            "truncated": truncated_reason is not None,
+            "truncated_reason": truncated_reason,
+            "limit_clamped": limit_clamped,
+            "truncated_cells": truncated_cells,
+            "warnings": ([table_views.WATCH_EVENTS_EMPTY]
+                         if result.watch_event_count == 0 else []),
+        }
+        if truncated_cells:
+            response["note"] = (f"{truncated_cells} cells were cut to "
+                                f"{QUERY_TABLE_MAX_CELL_CHARS} characters; use get_transcript "
+                                "for a full transcript")
+        if truncated_reason == "response_chars":
+            response["note_rows"] = (f"rows past {QUERY_TABLE_MAX_RESPONSE_CHARS} characters "
+                                     "were left out; ask for fewer columns or a lower limit")
+        return response
 
     async def _batch_fetch_transcripts(self, args: dict[str, Any]) -> dict[str, Any]:
         """Fetch transcripts for all videos in a playlist."""

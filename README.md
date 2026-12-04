@@ -350,6 +350,46 @@ yanger fetch-metadata
 - Pagination for large playlists (7000+ videos)
 - Works offline with cached content
 
+### Data tables (`yanger table`)
+
+Flat tables of what you watch, for pandas, DuckDB or a spreadsheet. Read from the cache
+only (no API calls); ad impressions are left out.
+
+```bash
+yanger table                                  # videos, printed as a table (TSV when piped)
+yanger table watches -o watches.parquet       # one row per watch
+yanger table channels --sort 'watch_count desc' -n 20
+yanger table --where "watch_count >= 3 AND channel LIKE '%talk%'" -o rewatched.csv
+yanger table --columns +duration,+transcript -o corpus.jsonl
+```
+
+| Table | One row per | Default columns |
+|-------|-------------|-----------------|
+| `videos` (default) | video watched or in an imported playlist | video_id, title, channel, url, first_watched, last_watched, watch_count, playlists, transcript_status |
+| `watches` | watch in your Takeout history | watched_at, video_id, title, channel, url, transcript_status |
+| `channels` | channel name | channel, channel_id, url, video_count, watch_count, first_watched, last_watched, transcript_count |
+
+- `--columns a,b` replaces the defaults; `--columns +a,+b` adds to them. Extra columns:
+  videos has channel_id, duration, description, transcript_language, transcript (the
+  caption text); watches has channel_id, duration, transcript. An unknown name lists them all.
+- `--where` is a SQL expression over the table's columns. It may not contain `;`,
+  comments, subqueries (`SELECT`, `WITH`, `VALUES`) or a `)` that closes the filter, and it
+  runs on a read-only connection that may read only what the tables read.
+- `--sort` takes `column [asc|desc]`, comma-separated. Defaults: videos by last_watched
+  (newest first), watches by watched_at (newest first), channels by watch_count.
+- `-o` picks the format from the suffix: `.csv`, `.tsv`, `.jsonl` or `.parquet`.
+  Parquet needs pyarrow: `pip install 'yanger[parquet]'`.
+- Times are UTC ISO 8601. playlists lists active imported playlists, separated by `; `.
+  transcript_status is SUCCESS, NOT_AVAILABLE, ERROR or NOT_FETCHED.
+- Channels are grouped by display name, so a renamed channel shows as two rows, and
+  videos with no known channel form one row with an empty channel.
+- The watch columns come from Takeout watch history. Until `yanger takeout` has imported
+  it, they are blank, the watches table is empty, and every run says so on stderr.
+
+Each table is a SQL view in the cache db (`view_videos`, `view_watches`,
+`view_channels`), created when yanger opens the cache, so you can also query them
+directly with `sqlite3 ~/.cache/yanger/cache.db`.
+
 ### Automated Data Sync (`yanger sync`)
 
 `yanger sync` is the automated version of the Takeout import above: it drives Google
@@ -509,6 +549,7 @@ async def connect_yanger():
 | `search_videos` | Search across all playlists |
 | `get_transcript` | Fetch video transcript |
 | `search_transcripts` | Search within transcripts |
+| `query_table` | Query the `yanger table` tables (videos, watches, channels) from the cache; no auth, at most 500 rows |
 | `find_duplicates` | Find duplicate videos |
 | `analyze_playlist` | Get playlist statistics |
 | `fabric_analyze` | Analyze video with Fabric patterns (the client's model via MCP sampling, or local Fabric) |

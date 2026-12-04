@@ -1116,3 +1116,90 @@ class TestTransientTranscriptCaching:
         cached_ids = {c.kwargs["video_id"] for c in mcp_server.cache.cache_transcript.call_args_list}
         assert cached_ids == {"vGone"}, "transient IP_BLOCKED must not be cached"
         assert result["failed_count"] == 2
+
+
+class TestQueryTable:
+    """Roadmap 4.2: query_table reads the cache's table views; no auth, capped rows."""
+
+    @pytest.fixture
+    def table_server(self, tmp_path, monkeypatch):
+        from yanger.cache import PersistentCache
+        cache = PersistentCache(cache_dir=tmp_path / "cache", auto_cleanup=False)
+        cache.import_virtual_playlist("History", [
+            {"video_id": f"vid{i:02d}", "title": f"Title {i}", "channel": "Chan"}
+            for i in range(5)])
+        cache.add_watch_events([
+            {"video_id": "vid00", "watched_at": "2025-01-01T00:00:00+00:00", "title": "T0",
+             "channel_title": "Chan", "channel_id": "UC0", "is_ad": False}])
+        server = YangerMCPServer()
+        server.cache = cache
+
+        def no_auth():
+            raise AssertionError("query_table must not authenticate")
+
+        monkeypatch.setattr(server, "_ensure_auth", no_auth)
+        return server
+
+    async def test_listed(self, table_server):
+        import mcp.types as t
+        handler = table_server.server.request_handlers[t.ListToolsRequest]
+        tools = (await handler(t.ListToolsRequest(method="tools/list"))).root.tools
+        tool = next(x for x in tools if x.name == "query_table")
+        assert tool.inputSchema["properties"]["table"]["enum"] == ["videos", "watches",
+                                                                    "channels"]
+        assert tool.inputSchema["properties"]["limit"]["minimum"] == 1
+
+    async def test_rows_and_truncation(self, table_server):
+        res = await table_server._handle_tool("query_table", {"table": "videos", "limit": 3})
+        assert res["count"] == 3 and res["truncated"] is True
+        assert res["truncated_reason"] == "limit"
+        assert list(res["rows"][0]) == res["columns"] == [
+            "video_id", "title", "channel", "url", "first_watched", "last_watched",
+            "watch_count", "playlists", "transcript_status"]
+        assert res["rows"][0]["video_id"] == "vid00" and res["warnings"] == []
+        full = await table_server._handle_tool("query_table", {"table": "videos"})
+        assert full["count"] == 5 and full["truncated"] is False
+
+    async def test_limit_clamped(self, table_server, monkeypatch):
+        monkeypatch.setattr("yanger.mcp_server.QUERY_TABLE_MAX_ROWS", 2)
+        res = await table_server._handle_tool("query_table", {"table": "videos", "limit": 10})
+        assert res["count"] == 2 and res["limit_clamped"] is True and res["truncated"] is True
+
+    @pytest.mark.parametrize("limit", [-1, 0, "5", True, 1.5])
+    async def test_bad_limit_rejected(self, table_server, limit):
+        res = await table_server._handle_tool("query_table", {"table": "videos", "limit": limit})
+        assert res["error"] == "bad_query"
+
+    async def test_injection_is_bad_query(self, table_server):
+        res = await table_server._handle_tool("query_table", {
+            "table": "videos",
+            "where": "1) UNION SELECT video_id, title FROM watch_events --"})
+        assert res["error"] == "bad_query" and "--where" in res["message"]
+
+    async def test_unknown_column_is_bad_query(self, table_server):
+        res = await table_server._handle_tool("query_table", {
+            "table": "channels", "columns": ["nope"]})
+        assert res["error"] == "bad_query" and "video_count" in res["message"]
+
+    async def test_empty_watch_history_warns(self, tmp_path):
+        from yanger.cache import PersistentCache
+        server = YangerMCPServer()
+        server.cache = PersistentCache(cache_dir=tmp_path / "empty", auto_cleanup=False)
+        res = await server._handle_tool("query_table", {"table": "watches"})
+        assert res["count"] == 0 and res["warnings"]
+
+    async def test_long_cell_cut_and_response_budget(self, table_server, monkeypatch):
+        segments = [{"start": i, "text": "word"} for i in range(1000)]
+        table_server.cache.cache_transcript(
+            "vid00", None, json.dumps({"segments": segments}), "en", True, "SUCCESS")
+        res = await table_server._handle_tool("query_table", {
+            "table": "videos", "columns": ["video_id", "transcript"],
+            "where": "video_id = 'vid00'"})
+        assert res["truncated_cells"] == 1
+        assert len(res["rows"][0]["transcript"]) == 2000
+        assert "get_transcript" in res["note"]
+
+        monkeypatch.setattr("yanger.mcp_server.QUERY_TABLE_MAX_RESPONSE_CHARS", 300)
+        res = await table_server._handle_tool("query_table", {"table": "videos"})
+        assert 1 <= res["count"] < 5
+        assert res["truncated"] is True and res["truncated_reason"] == "response_chars"

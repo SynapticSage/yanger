@@ -27,6 +27,7 @@ from .api_client import YouTubeAPIClient
 from .cache import PersistentCache, default_cache_dir
 from .takeout import TakeoutParser
 from .export import PlaylistExporter
+from . import table_views as tv
 
 
 console = Console()
@@ -879,6 +880,61 @@ def export(format, output, include_virtual, include_real, verbose):
             if verbose:
                 console.print_exception()
             sys.exit(1)
+
+
+@cli.command(name='table')
+@click.argument('table', type=click.Choice(list(tv.TABLES)),
+                default='videos')
+@click.option('-c', '--columns',
+              help="Comma-separated columns: 'a,b' replaces the defaults, '+a,+b' adds to them.")
+@click.option('-w', '--where', help="SQL expression over this table's columns, e.g. "
+                                    "\"watch_count >= 2 AND channel LIKE '%talk%'\".")
+@click.option('-s', '--sort', help="'column [asc|desc]', comma-separated.")
+@click.option('-n', '--limit', type=click.IntRange(min=1), help='At most N rows.')
+@click.option('-o', '--output', type=click.Path(dir_okay=False, path_type=Path),
+              help='Write .csv, .tsv, .jsonl or .parquet (by suffix) instead of printing.')
+def table_command(table, columns, where, sort, limit, output):
+    """Flat tables of what you watch, for data science (roadmap 4.2).
+
+    TABLE is videos (one row per video), watches (one row per watch) or channels. Read from
+    the cache only; ad impressions are left out. Printed as a table on a terminal and as
+    TSV when piped.
+
+    Examples:
+        yanger table --where 'watch_count >= 3' --sort 'last_watched desc'
+        yanger table watches -o watches.parquet
+        yanger table videos --columns +duration,+transcript -o corpus.jsonl
+    """
+    # Log lines go to stdout through the shared console; move them to stderr so piped
+    # stdout holds only the table.
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, RichHandler):
+            handler.console = Console(stderr=True)
+    try:
+        if output:
+            try:
+                tv.check_output(output)   # suffix, and pyarrow for .parquet, before the query
+            except ImportError as e:
+                raise click.ClickException(str(e))
+        cache = PersistentCache(auto_cleanup=False)   # a read; never expire playlists
+        result = tv.query_table(cache.db_path, table,
+                                columns=columns.split(',') if columns else None,
+                                where=where, sort=sort, limit=limit)
+    except tv.TableQueryError as e:
+        raise click.UsageError(str(e))
+    if result.watch_event_count == 0:
+        click.echo(tv.WATCH_EVENTS_EMPTY, err=True)
+    if output:
+        tv.write_file(output, result)
+        click.echo(f"Wrote {len(result.rows)} rows to {output}", err=True)
+        return
+    # A closed pipe (`| head`) raises EPIPE here; click's main turns that into a quiet exit 1.
+    if tv.stdout_is_tty():
+        tv.print_rich(result)
+    else:
+        tv.write_delimited(sys.stdout, result, '\t')
+        sys.stdout.flush()
+    click.echo(f"{len(result.rows)} rows", err=True)
 
 
 @cli.command(name='dedupe-virtual')
