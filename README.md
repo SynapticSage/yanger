@@ -578,9 +578,11 @@ opt in. `order_by: "recent"` puts the newest watch first; `"score"` ranks by rec
 skips Shorts (cached duration <= 60 s, or `#shorts` in the title) and music (channel name ending
 in ` - Topic` or `VEVO`; YouTube's category is not cached). `pin_channel` fetches one channel first.
 Skipped videos are counted in the result's `queue.excluded`, never fetched; videos that cannot be
-judged (no cached duration: run `yanger fetch-metadata`; no channel) are kept and counted in
-`queue.unknown`, and `queue.warnings` says when watch history is empty or a pin matched nothing.
-The daily-transcripts job (`scripts/daily-transcripts/run.sh`) uses `score` with both filters.
+judged (no cached duration: run `yanger fetch-metadata`; no channel) are kept, counted in
+`queue.unknown` and named in `queue.warnings`, which also says when watch history is empty or a
+pin matched nothing. Counts cover the videos the call may fetch (every video with
+`skip_cached: false`). The daily-transcripts job (`scripts/daily-transcripts/run.sh`) uses `score`
+with both filters, and stops ("backfill complete") once only Shorts and music lack a transcript.
 
 **Resources and prompts**: clients that browse MCP resources see `yanger://playlists`,
 `yanger://playlists/{id}`, `yanger://transcripts` and `yanger://transcripts/{video_id}`, and each

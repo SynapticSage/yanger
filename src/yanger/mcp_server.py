@@ -553,6 +553,13 @@ def parse_iso8601_duration(text: Any) -> Optional[int]:
     return ((days * 24 + hours) * 60 + minutes) * 60 + seconds or None
 
 
+def _watch_time(text: str) -> datetime:
+    """A watched_at value as an aware datetime. The Takeout JSON reader stores a time that
+    had no offset as naive text; it is read as UTC, as the HTML reader's times are."""
+    dt = datetime.fromisoformat(text)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
 def _is_music_channel(channel: str) -> bool:
     return channel.endswith(" - Topic") or channel.casefold().endswith("vevo")
 
@@ -563,8 +570,9 @@ def backfill_order(db_path: Path, video_ids: List[str], pending: set, order_by: 
                    ) -> tuple[List[str], dict[str, Any]]:
     """(video_ids reordered with filtered-out ones dropped, the queue report).
 
-    Reads view_videos once (never its transcript column). pending: the ids still without a
-    final transcript status; every count in the report is over those. fallback maps an id
+    Reads view_videos once (never its transcript column). pending: the ids this call may
+    fetch (without a final transcript status, or all of them when skip_cached is false);
+    every count in the report is over those. fallback maps an id
     that is not in view_videos (a never-watched video in a real playlist) to (title,
     channel, duration) from its playlist item. Raises sqlite3.Error if the views can't be read.
     """
@@ -582,7 +590,7 @@ def backfill_order(db_path: Path, video_ids: List[str], pending: set, order_by: 
             channel_videos[channel] = channel_videos.get(channel, 0) + 1
     max_affinity = max(channel_videos.values(), default=0)
     newest = max((r[5] for r in rows if r[5]), default=None)
-    newest_dt = datetime.fromisoformat(newest) if newest else None
+    newest_dt = _watch_time(newest) if newest else None
 
     pin = pin_channel.casefold() if pin_channel is not None else None
     excluded = {"shorts": 0, "music": 0}
@@ -616,14 +624,14 @@ def backfill_order(db_path: Path, video_ids: List[str], pending: set, order_by: 
         pinned += is_pinned and is_pending
 
         if order_by == "score":
-            recency = (0.5 ** ((newest_dt - datetime.fromisoformat(last)).total_seconds()
+            recency = (0.5 ** ((newest_dt - _watch_time(last)).total_seconds()
                                / 86400 / HALF_LIFE_DAYS) if last else 0.0)
             rewatch = min(max(count - 1, 0), REWATCH_CAP) / REWATCH_CAP
             affinity = (math.log1p(channel_videos.get(channel, 0)) / math.log1p(max_affinity)
                         if channel and max_affinity else 0.0)
             key: tuple = (-(recency + rewatch + affinity),)
         elif order_by == "recent":
-            key = (0, -datetime.fromisoformat(last).timestamp()) if last else (1, 0.0)
+            key = (0, -_watch_time(last).timestamp()) if last else (1, 0.0)
         else:
             key = ()
         queue.append((not is_pinned, key, index, vid))
@@ -640,6 +648,9 @@ def backfill_order(db_path: Path, video_ids: List[str], pending: set, order_by: 
         warnings.append(f"{unknown['duration']} queued videos have no cached duration and no "
                         "#shorts tag, so Shorts among them are not skipped; cache durations "
                         "with `yanger fetch-metadata` (uses YouTube API quota).")
+    if unknown.get("channel"):
+        warnings.append(f"{unknown['channel']} queued videos have no channel name, so music "
+                        "among them is not skipped (music is judged by channel name only).")
     if missing:
         warnings.append(f"{missing} queued videos are not in watch history or imported "
                         "playlists: they have no watch data (score 0, never 'recent'), and "
@@ -660,10 +671,30 @@ def backfill_order(db_path: Path, video_ids: List[str], pending: set, order_by: 
         "unknown": unknown,
         "pinned": pinned,
         "detection": detection,
-        "notes": "Counts are over videos still without a final transcript status. Excluded "
+        "notes": "Counts are over the videos this call may fetch: those still without a final "
+                 "transcript status, or every video when skip_cached is false. Excluded "
                  "videos are never fetched but still count in remaining_count.",
         "warnings": warnings,
     }
+
+
+def history_backfill_left(db_path: Path, filters: List[str]) -> int:
+    """How many 'History (Imported)' videos batch_fetch_transcripts with `filters` can still
+    fetch: no final transcript status, and not excluded by the filters. The stop condition
+    of scripts/daily-transcripts/run.sh, so it never waits on videos the batch skips.
+    Raises LookupError when there is no History playlist to back-fill."""
+    cache = PersistentCache(cache_dir=db_path.parent, auto_cleanup=False)
+    history = [p for p in cache.get_virtual_playlists() if p["title"] == "History (Imported)"]
+    if not history:
+        raise LookupError(f"no 'History (Imported)' playlist in {db_path}; "
+                          "import one with `yanger takeout`")
+    video_ids = list(dict.fromkeys(v["video_id"] for p in history
+                                   for v in cache.get_virtual_videos(p["id"])))
+    statuses = cache.get_transcript_statuses(video_ids)
+    pending = {v for v in video_ids if should_refetch(statuses.get(v))}
+    order, _ = backfill_order(db_path, [v for v in video_ids if v in pending], pending,
+                              "playlist", filters, None)
+    return len(order)
 
 
 # Transcript fetch+cache and its terminal-vs-transient policy now live in one place:
@@ -3255,9 +3286,10 @@ class YangerMCPServer:
         playlist_id = args["playlist_id"]
         limit = args.get("limit", 50)
         skip_cached = args.get("skip_cached", True)
-        # Roadmap 4.7 queue arguments; validated before anything is fetched.
-        order_by = args.get("order_by", "playlist")
-        filters = args.get("filter", [])
+        # Roadmap 4.7 queue arguments; validated before anything is fetched. JSON null, as
+        # some clients send for an unset optional argument, means the default.
+        order_by = "playlist" if args.get("order_by") is None else args["order_by"]
+        filters = [] if args.get("filter") is None else args["filter"]
         pin_channel = args.get("pin_channel")
         if order_by not in BACKFILL_ORDERS:
             return {"error": "bad_query",
@@ -3315,8 +3347,12 @@ class YangerMCPServer:
         order = video_ids
         filters = filters or []
         if order_by != "playlist" or filters or pin_channel is not None:
-            statuses = self.cache.get_transcript_statuses(video_ids)
-            pending = {v for v in video_ids if should_refetch(statuses.get(v))}
+            # The videos this call may fetch: skip_cached=false refetches final ones too.
+            if skip_cached:
+                statuses = self.cache.get_transcript_statuses(video_ids)
+                pending = {v for v in video_ids if should_refetch(statuses.get(v))}
+            else:
+                pending = set(video_ids)
             try:
                 order, queue = backfill_order(self.cache.db_path, video_ids, pending,
                                               order_by, filters, pin_channel, fallback)

@@ -39,19 +39,22 @@ cd "$REPO"
 final_count() {
     sqlite3 "$CACHE_DB" "SELECT count(*) FROM video_transcripts WHERE fetch_status IN ('SUCCESS','NOT_AVAILABLE')"
 }
-# Counts the Shorts and music the batch skips too, so once only they are left it never
-# reaches 0 and each run fails loudly with "no new transcripts" (follow-up: same exclusions).
+# The batch's filters (roadmap 4.7), used by both the prompt and remaining().
+FILTERS='["skip_shorts","skip_music"]'
+# History videos the batch can still fetch: no final transcript status and not excluded by
+# FILTERS (the batch's own rule), so Shorts and music never keep the backfill "unfinished".
+# No History playlist exits 1 (LookupError), which the ERR trap reports.
 remaining() {
-    sqlite3 "$CACHE_DB" "SELECT count(*) FROM virtual_videos v
-        JOIN virtual_playlists p ON p.id = v.playlist_id
-        LEFT JOIN video_transcripts t ON t.video_id = v.video_id
-             AND t.fetch_status IN ('SUCCESS','NOT_AVAILABLE')
-        WHERE p.title = 'History (Imported)' AND t.video_id IS NULL"
+    "$REPO/.venv/bin/python" -I -c '
+import json, sys
+from pathlib import Path
+from yanger.mcp_server import history_backfill_left
+print(history_backfill_left(Path(sys.argv[1]), json.loads(sys.argv[2])))' "$CACHE_DB" "$FILTERS"
 }
 
 left=$(remaining)
 if [ "$left" -eq 0 ]; then
-    echo "backfill complete: every History video has a final transcript status"
+    echo "backfill complete: every History video has a final transcript status or is a Short or music"
     exit 0
 fi
 before=$(final_count)
@@ -59,7 +62,7 @@ before=$(final_count)
 PROMPT="You can use yanger's MCP tools, which manage a person's YouTube library. \
 Task: grow their local transcript collection from their watch history. Find the \
 imported watch-history playlist ('History (Imported)'). Call batch_fetch_transcripts \
-on it once, with limit $BATCH, order_by \"score\" and filter [\"skip_shorts\",\"skip_music\"]: \
+on it once, with limit $BATCH, order_by \"score\" and filter $FILTERS: \
 it skips videos that already have a transcript and fetches the highest-priority rest. \
 Finish with a short report: the video IDs you fetched, any failures with their \
 reasons, how many videos in the history still lack a transcript, and the result's \
@@ -83,7 +86,7 @@ sys.exit(1 if err else 0)'
 
 after=$(final_count)
 added=$((after - before))
-echo "verified: transcripts with a final status $before -> $after (+$added); $(remaining) History videos left"
+echo "verified: transcripts with a final status $before -> $after (+$added); $(remaining) History videos left to fetch"
 [ "$added" -gt 0 ] || fail "the agent run finished but no new transcripts were cached"
 
 "$REPO/.venv/bin/python" -I "$REPO/scripts/daily-transcripts/export_new.py" \
