@@ -49,9 +49,10 @@ _PRE_3_5_DISPLAY_KEYS = {
 }
 
 
-def test_display_keys_unchanged_plus_paging():
-    """Help keeps every key it showed; pageup/pagedown (handled, never listed) now appear."""
-    assert set(_by_display()) == _PRE_3_5_DISPLAY_KEYS | {"pageup", "pagedown"}
+def test_display_keys_unchanged_plus_paging_and_yank():
+    """Help keeps every key it showed; pageup/pagedown (handled, never listed) now appear,
+    and yn/yp (copy title/link to the system clipboard) were added later."""
+    assert set(_by_display()) == _PRE_3_5_DISPLAY_KEYS | {"pageup", "pagedown", "yn", "yp"}
 
 
 def test_every_binding_has_a_unique_action_id():

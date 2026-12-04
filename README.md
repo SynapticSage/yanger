@@ -88,6 +88,8 @@ yanger  # Will authenticate on first run
 |-----|--------|
 | `dd` | Cut selected/marked videos |
 | `yy` | Copy selected/marked videos |
+| `yn` | Copy the video title(s) to the system clipboard |
+| `yp` | Copy the video link(s) to the system clipboard |
 | `pp` | Paste videos from clipboard |
 | `dD` | Delete selected/marked videos |
 | `u/U` | Undo/redo last operation |

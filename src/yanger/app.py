@@ -93,6 +93,8 @@ _APP_KEY_ACTIONS = {
     "visual_unmark": ("_enter_visual_unmark", ()),
     "cut": ("execute_ranger_command", ("d",)),
     "copy": ("execute_ranger_command", ("y",)),
+    "yank_name": ("yank_to_clipboard", ("name",)),
+    "yank_link": ("yank_to_clipboard", ("link",)),
     "paste": ("execute_ranger_command", ("p",)),
     "delete_videos": ("handle_delete_videos", ()),
     "bulk_edit": ("execute_bulkedit", ()),
@@ -897,6 +899,40 @@ class YouTubeRangerApp(App):
         # No selection
         self.notify("No video or playlist selected", severity="warning", timeout=2)
     
+    async def yank_to_clipboard(self, what: str) -> None:
+        """yn / yp: copy the title(s) or link(s) of the marked videos, else the current one,
+        to the system clipboard, one per line (ranger's yank-name / yank-path)."""
+        import subprocess
+        from .core.system_clipboard import ClipboardUnavailable, copy_text
+
+        column = self.miller_view.video_column
+        videos = column.get_marked_videos()
+        if not videos and 0 <= column.selected_index < len(column.videos):
+            videos = [column.videos[column.selected_index]]
+        if not videos:
+            self._notify_status("No video to copy", error=True)
+            return
+        if what == "name":
+            lines = [v.title for v in videos]
+        else:
+            lines = [f"https://www.youtube.com/watch?v={v.id}" for v in videos]
+        text = "\n".join(lines)
+        noun = ("title" if what == "name" else "link") + ("s" if len(lines) > 1 else "")
+
+        try:
+            via = await asyncio.to_thread(copy_text, text)
+        except ClipboardUnavailable:
+            # No OS clipboard command: the terminal's OSC 52 escape works only where the
+            # terminal allows it, so say which route was taken.
+            self.copy_to_clipboard(text)
+            via = "the terminal (OSC 52; needs terminal support)"
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
+            self._notify_status(f"Copy failed: {e}", error=True)
+            return
+
+        shown = lines[0] if len(lines) == 1 else f"{len(lines)} {noun}"
+        self.notify(f"Copied {shown} via {via}".replace("[", "\\["), timeout=3)
+
     def action_undo(self) -> None:
         """Undo the last operation."""
         if not self._operation_stack.can_undo():
@@ -1325,7 +1361,7 @@ class YouTubeRangerApp(App):
         mv = self.miller_view
         if action in _MILLER_KEY_ACTIONS:
             return mv is not None
-        if action in ("cut", "copy", "delete_videos"):
+        if action in ("cut", "copy", "delete_videos", "yank_name", "yank_link"):
             return bool(mv and mv.focused_column == 1 and mv.video_column)
         if action == "paste":
             return bool(mv and mv.focused_column == 1)

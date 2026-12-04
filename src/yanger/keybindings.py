@@ -198,6 +198,8 @@ class KeybindingRegistry:
         self.register("cut", ["d d"], "Cut selected/marked videos", KeyContext.VIDEO, "Operations")
         self.register("delete_videos", ["d D"], "Delete selected/marked videos (permanent)", KeyContext.VIDEO, "Operations")
         self.register("copy", ["y y"], "Copy selected/marked videos", KeyContext.VIDEO, "Operations")
+        self.register("yank_name", ["y n"], "Copy video title(s) to the system clipboard", KeyContext.VIDEO, "Operations")
+        self.register("yank_link", ["y p"], "Copy video link(s) to the system clipboard", KeyContext.VIDEO, "Operations")
         self.register("paste", ["p p"], "Paste videos from clipboard", KeyContext.VIDEO, "Operations")
 
         # Undo/Redo

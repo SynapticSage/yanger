@@ -49,6 +49,8 @@
 # cut: "d d"
 # delete_videos: "d D"
 # copy: "y y"
+# yank_name: "y n"
+# yank_link: "y p"
 # paste: "p p"
 # undo: "u"
 # redo: "U"   # single key
