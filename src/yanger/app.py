@@ -1239,27 +1239,38 @@ class YouTubeRangerApp(App):
             self.notify("No export directory configured in settings", severity="warning")
             return
 
-        from pathlib import Path
-        export_path = Path(export_dir)
+        video_id = self.current_video.id
+        export_path = Path(export_dir).expanduser()
+        export_txt = self.settings.transcripts.export_txt
+        export_json = self.settings.transcripts.export_json
 
-        # Export using cache method
-        try:
-            exported_files = await asyncio.to_thread(
-                self._cache.export_transcript,
-                self.current_video.id,
-                export_path,
-                export_txt=self.settings.transcripts.export_txt,
-                export_json=self.settings.transcripts.export_json
-            )
-
-            if exported_files:
-                file_list = ", ".join([str(f.name) for f in exported_files])
-                self.notify(f"Exported: {file_list}", timeout=4)
+        # The files the cache method will write: a format must be switched on and cached.
+        names = []
+        if export_txt and transcript_data['transcript_text']:
+            names.append(f"{video_id}.txt")
+        if export_json and transcript_data['transcript_json']:
+            names.append(f"{video_id}.json")
+        if not names:
+            if not export_txt and not export_json:
+                why = "transcripts.export_txt and export_json are both off; :set one to true"
             else:
-                self.notify("No files exported (check settings)", severity="warning")
+                why = "the format you asked for is not cached for this video"
+            self.notify(f"Nothing exported: {why}", severity="warning")
+            return
+
+        try:
+            ok, error = await asyncio.to_thread(
+                self._cache.export_transcript, video_id, export_path,
+                export_txt=export_txt, export_json=export_json)
+            if ok:
+                self.notify(f"Exported {', '.join(names)} to "
+                            f"{escape_markup(str(export_path))}", timeout=4)
+            else:
+                logger.error(f"Export failed for {video_id}: {error}")
+                self.notify(f"Export failed: {escape_markup(str(error))}", severity="error")
         except Exception as e:
             logger.error(f"Error exporting transcript: {e}")
-            self.notify(f"Export failed: {e}", severity="error")
+            self.notify(f"Export failed: {escape_markup(str(e))}", severity="error")
 
 
     async def on_key(self, event: events.Key) -> None:

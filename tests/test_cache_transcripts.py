@@ -363,6 +363,26 @@ class TestExportTranscript:
         assert success is True
         assert export_dir.exists()
 
+    def _cache_both(self, test_cache, video_id, sample_transcript_data):
+        text = TranscriptFetcher.format_as_text(sample_transcript_data)
+        test_cache.cache_transcript(
+            video_id=video_id,
+            transcript_text=TranscriptFetcher.compress_transcript(text),
+            transcript_json=TranscriptFetcher.format_as_json(sample_transcript_data),
+            language="en", auto_generated=False, fetch_status="SUCCESS")
+
+    def test_export_txt_off_writes_only_json(self, test_cache, tmp_path, sample_transcript_data):
+        self._cache_both(test_cache, "v1", sample_transcript_data)
+        ok, error = test_cache.export_transcript("v1", tmp_path / "out", export_txt=False)
+        assert (ok, error) == (True, None)
+        assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["v1.json"]
+
+    def test_export_json_off_writes_only_txt(self, test_cache, tmp_path, sample_transcript_data):
+        self._cache_both(test_cache, "v1", sample_transcript_data)
+        ok, error = test_cache.export_transcript("v1", tmp_path / "out", export_json=False)
+        assert (ok, error) == (True, None)
+        assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["v1.txt"]
+
 
 class TestClearTranscriptCache:
     """Test clear_transcript_cache method."""
