@@ -552,10 +552,22 @@ async def connect_yanger():
 | `get_transcript` | Fetch video transcript |
 | `search_transcripts` | Search within transcripts |
 | `query_table` | Query the `yanger table` tables (videos, watches, channels) from the cache; no auth, at most 500 rows |
+| `corpus_stats` | Videos by transcript status, coverage, fetch queue, failures by kind, watch-history totals |
+| `get_transcript_segment` | Cached caption segments of one video between two timestamps |
+| `list_watch_events` | Watches newest first, filtered by `since` (ISO date/time) and `channel` |
+| `get_video` | One video's metadata, transcript status and watch times in one call |
 | `find_duplicates` | Find duplicate videos |
 | `analyze_playlist` | Get playlist statistics |
 | `fabric_analyze` | Analyze video with Fabric patterns (the client's model via MCP sampling, or local Fabric) |
 | `check_quota` | Check API quota usage |
+
+**Corpus tools (roadmap 4.9)**: `corpus_stats`, `get_transcript_segment`, `list_watch_events` and
+`get_video` read the local cache only (the same views as `yanger table`): no sign-in, no quota, no
+network. Lists are capped (500 watch rows, 1000 segments, about 50,000 characters per response)
+and say `truncated` with a reason when cut. `corpus_stats` counts only cached statuses: transient
+fetch failures are retried, not cached, so its notes point to the daily-transcripts log. A
+transcript that is not cached is an error naming `get_transcript`. `get_video` has no stored
+analyses yet; they join it when roadmap 4.6 adds the analyses store.
 
 **Resources and prompts**: clients that browse MCP resources see `yanger://playlists`,
 `yanger://playlists/{id}`, `yanger://transcripts` and `yanger://transcripts/{video_id}`, and each
