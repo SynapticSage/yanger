@@ -10,6 +10,7 @@ import json
 import time
 import shutil
 import signal
+import sqlite3
 import logging
 import subprocess
 import urllib.request
@@ -922,10 +923,15 @@ def table_command(table, columns, where, sort, limit, output):
                                 where=where, sort=sort, limit=limit)
     except tv.TableQueryError as e:
         raise click.UsageError(str(e))
+    except sqlite3.Error as e:   # e.g. 'database is locked': exit 1 with the reason
+        raise click.ClickException(f"cache query failed: {e}")
     if result.watch_event_count == 0:
         click.echo(tv.WATCH_EVENTS_EMPTY, err=True)
     if output:
-        tv.write_file(output, result)
+        try:
+            tv.write_file(output, result)
+        except OSError as e:
+            raise click.ClickException(f"cannot write {output}: {e}")
         click.echo(f"Wrote {len(result.rows)} rows to {output}", err=True)
         return
     # A closed pipe (`| head`) raises EPIPE here; click's main turns that into a quiet exit 1.

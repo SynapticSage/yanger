@@ -395,3 +395,60 @@ def test_closed_pipe_exits_quietly(cache, cache_dir):
     proc.wait(timeout=60)
     assert "Traceback" not in stderr and "BrokenPipe" not in stderr
     assert proc.returncode == 1
+
+
+# ----- review fixes ----------------------------------------------------------------------
+
+def test_empty_history_watch_count_is_zero_and_the_warning_says_so(cache_dir):
+    c = PersistentCache(cache_dir=cache_dir, auto_cleanup=False)
+    c.import_virtual_playlist("History", [{"video_id": "vvv", "title": "V", "channel": "C"}])
+    r = _run("--columns", "video_id,first_watched,last_watched,watch_count")
+    assert _tsv(r)[1] == ["vvv", "", "", "0"]
+    assert "watch_count is 0" in r.stderr and "watch_count are blank" not in r.stderr
+
+
+def test_unwritable_output_is_a_click_error(cache, tmp_path):
+    r = _run("-o", str(tmp_path / "no" / "such" / "dir.csv"))
+    assert r.exit_code == 1 and isinstance(r.exception, SystemExit)
+    assert "dir.csv" in r.output
+
+
+def test_sqlite_error_without_where_is_a_click_error(cache, monkeypatch):
+    def locked(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(tv, "query_table", locked)
+    r = _run()
+    assert r.exit_code == 1 and isinstance(r.exception, SystemExit)
+    assert "database is locked" in r.output
+
+
+@pytest.mark.skipif(not hasattr(sqlite3.Connection, "setlimit"),
+                    reason="Connection.setlimit needs Python 3.11+")
+def test_where_cannot_allocate_huge_values(cache):
+    with pytest.raises(tv.TableQueryError, match="too big"):
+        tv.query_table(cache.db_path, "videos", where="length(randomblob(100000000)) > 0")
+
+
+@pytest.mark.parametrize("fragment", [
+    "video_id IN watch_events",
+    'video_id IN "cache_metadata"',
+    "video_id NOT IN pragma_table_info('watch_events')",
+    "video_id in json_each('[1]')",
+])
+def test_where_rejects_selectless_subqueries(fragment):
+    with pytest.raises(tv.TableQueryError, match="IN"):
+        tv.check_where(fragment)
+
+
+@pytest.mark.parametrize("fragment", [
+    "video_id IN ('aaa', 'bbb')", "video_id NOT IN('aaa')", "title = 'in watch_events'"])
+def test_where_allows_in_lists(fragment):
+    tv.check_where(fragment)
+
+
+@pytest.mark.parametrize("table", list(tv.TABLES))
+def test_videos_fallbacks_use_an_index(cache, table):
+    """The title/channel/duration/description fallbacks look videos up by id per row."""
+    view = tv.TABLES[table][0]
+    plan = [r["detail"] for r in _q(cache, f"EXPLAIN QUERY PLAN SELECT * FROM {view}")]
+    assert not [d for d in plan if d == "SCAN v" or d.startswith("SCAN v ")], plan

@@ -1203,3 +1203,13 @@ class TestQueryTable:
         res = await table_server._handle_tool("query_table", {"table": "videos"})
         assert 1 <= res["count"] < 5
         assert res["truncated"] is True and res["truncated_reason"] == "response_chars"
+
+    async def test_budget_counts_rows_as_sent(self, table_server, monkeypatch):
+        """call_tool sends indent=2 JSON, so the row budget must hold for that form."""
+        budget = 1000
+        monkeypatch.setattr("yanger.mcp_server.QUERY_TABLE_MAX_RESPONSE_CHARS", budget)
+        res = await table_server._handle_tool("query_table", {"table": "videos"})
+        assert res["truncated_reason"] == "response_chars" and res["count"] >= 1
+        sent = json.dumps(res, indent=2, default=str)
+        rows_sent = sent[sent.index('"rows": ['):sent.index('"count":')]
+        assert len(rows_sent) <= budget

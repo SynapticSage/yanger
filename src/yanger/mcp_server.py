@@ -2505,7 +2505,8 @@ class YangerMCPServer:
                     value = value[:QUERY_TABLE_MAX_CELL_CHARS]
                     truncated_cells += 1
                 row[col] = value
-            size = len(json.dumps(row, default=str))
+            # Measured as call_tool sends it: indent=2, nested at the depth of "rows".
+            size = len(json.dumps({"rows": [row]}, indent=2, default=str))
             if rows and used + size > QUERY_TABLE_MAX_RESPONSE_CHARS:
                 truncated_reason = "response_chars"
                 break

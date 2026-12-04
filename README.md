@@ -373,8 +373,9 @@ yanger table --columns +duration,+transcript -o corpus.jsonl
   videos has channel_id, duration, description, transcript_language, transcript (the
   caption text); watches has channel_id, duration, transcript. An unknown name lists them all.
 - `--where` is a SQL expression over the table's columns. It may not contain `;`,
-  comments, subqueries (`SELECT`, `WITH`, `VALUES`) or a `)` that closes the filter, and it
-  runs on a read-only connection that may read only what the tables read.
+  comments, subqueries (`SELECT`, `WITH`, `VALUES`, or `IN` without a parenthesised list)
+  or a `)` that closes the filter, and it runs on a read-only connection that may read
+  only what the tables read and, on Python 3.11+, build no value over 10 MB.
 - `--sort` takes `column [asc|desc]`, comma-separated. Defaults: videos by last_watched
   (newest first), watches by watched_at (newest first), channels by watch_count.
 - `-o` picks the format from the suffix: `.csv`, `.tsv`, `.jsonl` or `.parquet`.
@@ -384,7 +385,8 @@ yanger table --columns +duration,+transcript -o corpus.jsonl
 - Channels are grouped by display name, so a renamed channel shows as two rows, and
   videos with no known channel form one row with an empty channel.
 - The watch columns come from Takeout watch history. Until `yanger takeout` has imported
-  it, they are blank, the watches table is empty, and every run says so on stderr.
+  it, first_watched and last_watched are blank, watch_count is 0, the watches table is
+  empty, and every run says so on stderr.
 
 Each table is a SQL view in the cache db (`view_videos`, `view_watches`,
 `view_channels`), created when yanger opens the cache, so you can also query them

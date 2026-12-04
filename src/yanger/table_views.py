@@ -11,7 +11,7 @@ touch PRAGMA user_version.
 query_table() runs a user query on one view. --where is a raw SQL expression, bounded in
 layers: a lexical guard (no statement separators, comments, subqueries or paren breakout),
 then a dedicated read-only connection whose authorizer allows only reading the columns the
-views themselves read, and an optional deadline.
+views themselves read, with a cap on string/blob size, and an optional deadline.
 """
 
 import csv
@@ -31,8 +31,8 @@ class TableQueryError(ValueError):
 
 # Shown whenever watch_events holds no (non-ad) watch, so empty watch columns are explained.
 WATCH_EVENTS_EMPTY = (
-    "watch_events has no watches (ad impressions are not counted): first_watched, "
-    "last_watched and watch_count are blank and the watches table has no rows. Import "
+    "watch_events has no watches (ad impressions are not counted): first_watched and "
+    "last_watched are blank, watch_count is 0 and the watches table has no rows. Import "
     "watch history with `yanger takeout <Takeout zip or folder>`.")
 
 
@@ -209,6 +209,11 @@ def ensure_views(conn: sqlite3.Connection) -> None:
 
 _QUOTES = {"'": "'", '"': '"', "`": "`", "[": "]"}
 _FORBIDDEN_WORDS = re.compile(r"\b(SELECT|VALUES|WITH)\b", re.IGNORECASE)
+# `x IN tbl` / `x IN tvf(...)` is a subquery with no SELECT; only `IN (list)` is allowed.
+_IN_NAME = re.compile(r"\bIN\b(?!\s*\()", re.IGNORECASE)
+# Largest string or blob the guarded connection may build or read (SQLITE_LIMIT_LENGTH),
+# so an expression like randomblob(10**9) fails at once instead of allocating it.
+MAX_VALUE_BYTES = 10_000_000
 
 
 def check_where(fragment: str) -> None:
@@ -216,7 +221,8 @@ def check_where(fragment: str) -> None:
 
     The fragment is placed in `WHERE (<fragment>)`. Outside quoted strings / identifiers it
     may not hold ';', a comment, a ')' that closes the wrapper, unbalanced parens or quotes,
-    or the words SELECT / VALUES / WITH (so no subquery, CTE or UNION breakout).
+    or the words SELECT / VALUES / WITH, or IN followed by anything but '(' (so no
+    subquery, CTE or UNION breakout, and no `x IN table` read of a base table).
     """
     bare: List[str] = []
     depth = 0
@@ -256,6 +262,10 @@ def check_where(fragment: str) -> None:
         raise TableQueryError(
             f"--where may not use {m.group(1).upper()}: it filters on this table's columns "
             "only (no subqueries)")
+    if _IN_NAME.search("".join(bare)):
+        raise TableQueryError(
+            "--where may use IN only with a parenthesised list, e.g. x IN ('a', 'b') "
+            "(IN <table> is a subquery)")
 
 
 def _allowed_reads(conn: sqlite3.Connection) -> set:
@@ -281,9 +291,13 @@ def open_guarded(db_path: Path) -> sqlite3.Connection:
 
     query_only refuses writes; the authorizer allows SELECT, reads of the recorded
     (table, column) pairs and any function but load_extension, and denies everything else
-    (PRAGMA, ATTACH, DDL, transactions, recursive CTEs).
+    (PRAGMA, ATTACH, DDL, transactions, recursive CTEs). No string or blob may exceed
+    MAX_VALUE_BYTES; Connection.setlimit needs Python 3.11+, so on 3.10 that cap is absent
+    and only the deadline (MCP) bounds an expression.
     """
     conn = sqlite3.connect(db_path)
+    if hasattr(conn, "setlimit"):
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)
     conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA query_only = ON")
     allowed = _allowed_reads(conn)

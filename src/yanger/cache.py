@@ -268,6 +268,8 @@ class PersistentCache:
             
             # Create indices for performance
             conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_playlist ON videos(playlist_id)")
+            # The 4.2 table views look videos up by id once per row.
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_id ON videos(id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_playlists_cached ON playlists(cached_at)")
             
             # Virtual playlists tables
