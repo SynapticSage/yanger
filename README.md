@@ -293,6 +293,64 @@ Press 'ge'
 - **Plain text** (.txt): Transcript as continuous text
 - **JSON** (.json): Segments with timestamps and metadata
 
+`ge` writes into `transcripts.export_directory` (a leading `~` is expanded) and writes
+only the formats switched on by `transcripts.export_txt` / `transcripts.export_json`.
+With both off, or with only a format that is not cached for the video, it warns and
+writes nothing.
+
+**Obsidian export** (`yanger export --format obsidian -o <vault folder>`):
+
+Writes one Markdown note per video with a cached transcript into the folder, for an
+[Obsidian](https://obsidian.md) vault. It reads the local cache only (no YouTube call,
+no quota). `-o` is required.
+
+```markdown
+---
+yanger_video_id: dQw4w9WgXcQ
+title: 'A: Talk [part 1]'
+channel: Some Channel
+url: https://www.youtube.com/watch?v=dQw4w9WgXcQ
+watched_at:
+- '2025-01-01T10:00:00+00:00'
+duration: PT10M23S
+language: en
+playlists:
+- Programming
+---
+
+# A: Talk \[part 1\]
+
+Channel: [[Some Channel]]
+
+## Transcript
+
+[0:00](https://youtu.be/dQw4w9WgXcQ?t=0) Welcome back. Today we look at...
+```
+
+- **title / channel**: the latest watch-history entry, else an imported playlist, else
+  the playlist cache. With no title the video id is used.
+- **watched_at**: every watch (ads left out), oldest first, from the watch history
+  imported by `yanger takeout`. Until you run it, `watched_at` is `[]` and the command
+  says so.
+- **duration**: ISO 8601 as cached by a metadata fetch, else `null`.
+- **playlists**: titles of the cached YouTube playlists and active imported playlists
+  that hold the video (not `History (Imported)`).
+- **Transcript**: captions merged into paragraphs (a break after a sentence once a
+  paragraph runs 30 s, or at 60 s regardless), each starting with a link to that moment.
+  `#`, `[`, `]` and `<` are backslash-escaped so they do not become tags, links or HTML.
+- **File names** come from the title, with `/ \ : * ? " < > | # ^ [ ]` replaced, leading
+  dots removed and at most 180 bytes. When the name is taken (compared ignoring case and
+  Unicode normalization, as macOS does), the note is `<title> (<video id>).md`.
+- **Re-running** updates notes in place: each note is found by its `yanger_video_id`, so a
+  note you renamed in Obsidian is still updated, and a note whose content did not change
+  is not rewritten. Only the folder's top level is read, and nothing is written outside it.
+- The summary line counts new / updated / unchanged notes and lists every skipped or
+  missing-field count (e.g. `bad_json 1`, `no_duration 3`). It exits 1 when a note could
+  not be written.
+
+> **Warning:** yanger regenerates these notes. Anything you type inside one is
+> overwritten on the next export; keep your own notes in separate files that link to them.
+
 **Notes**:
 - Uses `youtube-transcript-api` library (no YouTube API quota)
 - Compressed storage saves ~70% space

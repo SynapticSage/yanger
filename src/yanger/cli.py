@@ -795,8 +795,8 @@ def sync(ctx, debug_port, profile_dir, download_dir, start_chrome,
 
 
 @cli.command()
-@click.option('--format', '-f', type=click.Choice(['json', 'csv', 'yaml']),
-              default='json', help='Export format')
+@click.option('--format', '-f', type=click.Choice(['json', 'csv', 'yaml', 'obsidian']),
+              default='json', help='Export format (obsidian: one note per transcript)')
 @click.option('--output', '-o', type=click.Path(), help='Output file path')
 @click.option('--include-virtual/--no-virtual', default=True, 
               help='Include virtual playlists')
@@ -810,8 +810,13 @@ def export(format, output, include_virtual, include_real, verbose):
         yanger export -o backup.json
         yanger export --format csv -o playlists/
         yanger export --no-real --format yaml
+        yanger export --format obsidian -o ~/Vault/YouTube
     """
     from datetime import datetime
+
+    if format == 'obsidian':
+        _export_obsidian(output)
+        return
     
     if verbose:
         setup_logging(verbose=True)
@@ -879,6 +884,42 @@ def export(format, output, include_virtual, include_real, verbose):
             if verbose:
                 console.print_exception()
             sys.exit(1)
+
+
+def _export_obsidian(output: Optional[str]) -> None:
+    """`yanger export --format obsidian`: cache only, no YouTube call (roadmap 4.5)."""
+    from rich.markup import escape
+    from .obsidian import export_obsidian
+
+    if not output:
+        raise click.UsageError("--format obsidian needs -o FOLDER")
+    folder = Path(output).expanduser()
+    if folder.exists() and not folder.is_dir():
+        raise click.UsageError(f"-o {output} is not a folder")
+    # auto_cleanup would delete expired videos rows (duration, playlists) as a side effect.
+    cache = PersistentCache(auto_cleanup=False)
+    try:
+        counts = export_obsidian(cache, folder)
+    except OSError as e:
+        console.print(f"[red]Obsidian export failed: {escape(str(e))}[/red]")
+        sys.exit(1)
+
+    if counts['transcripts'] == 0:
+        console.print("No cached transcripts to export")
+    console.print(f"Obsidian export to {escape(str(folder))}: {counts['written_new']} new, "
+                  f"{counts['updated']} updated, {counts['unchanged']} unchanged",
+                  soft_wrap=True)
+    problems = [f"{key.removeprefix('skipped_')} {counts[key]}" for key in (
+        'skipped_bad_json', 'skipped_no_json', 'no_segments', 'no_watched_at', 'no_title',
+        'no_channel', 'no_duration', 'refused', 'write_errors', 'unparsed_notes',
+        'duplicate_notes') if counts[key]]
+    if problems:
+        console.print(f"[yellow]Reported: {', '.join(problems)}[/yellow]", soft_wrap=True)
+    if counts['no_watched_at'] and counts['watch_events_total'] == 0:
+        console.print("[yellow]watch_events is empty: notes have no watched_at; run "
+                      "`yanger takeout` to import watch history[/yellow]", soft_wrap=True)
+    if counts['refused'] or counts['write_errors']:
+        sys.exit(1)
 
 
 @cli.command(name='dedupe-virtual')
