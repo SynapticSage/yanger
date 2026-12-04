@@ -205,7 +205,7 @@ CORPUS_TRANSIENT_NOTE = (
     "Transient fetch failures (IP_BLOCKED, ERROR) are retried and no longer cached, so new ones "
     "are not counted here; see the daily-transcripts log. ERROR / IP_BLOCKED rows that do "
     "appear are legacy, cached before that rule, and count in failures_by_kind and "
-    "queue_depth.corpus.")
+    "queue_depth.corpus; legacy 'ERROR: <message>' statuses are all counted as ERROR.")
 CORPUS_NOTES = (
     CORPUS_TRANSIENT_NOTE,
     "queue_depth.corpus: videos watched or in an imported playlist without a final transcript "
@@ -223,6 +223,9 @@ def _corpus_connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA query_only = ON")
+    # sqlite3 opens no transaction for SELECTs, so under WAL each statement would read its
+    # own snapshot; one read transaction keeps a response's counts consistent.
+    conn.execute("BEGIN")
     return conn
 
 
@@ -255,8 +258,11 @@ def _parse_segments(transcript_json: Optional[str]) -> tuple[Optional[list], Opt
 def corpus_stats(db_path: Path) -> dict[str, Any]:
     """Coverage, queue depth and failures by kind over view_videos, plus watch_events totals."""
     with closing(_corpus_connect(db_path)) as conn:
-        by_status = dict(conn.execute(
-            "SELECT transcript_status, COUNT(*) FROM view_videos GROUP BY 1").fetchall())
+        # Legacy rows store 'ERROR: <message>'; one kind per message would grow without bound.
+        by_status = dict(conn.execute("""
+            SELECT CASE WHEN transcript_status LIKE 'ERROR%' THEN 'ERROR'
+                        ELSE transcript_status END, COUNT(*)
+            FROM view_videos GROUP BY 1""").fetchall())
         # Verbatim from scripts/daily-transcripts/run.sh remaining(), so the two agree.
         history_queue = conn.execute("""SELECT count(*) FROM virtual_videos v
             JOIN virtual_playlists p ON p.id = v.playlist_id
@@ -469,18 +475,30 @@ def _corpus_count(args: dict[str, Any], key: str, default: int,
     return min(value, maximum), value > maximum
 
 
+def _required(args: dict[str, Any], key: str) -> Any:
+    if key not in args:
+        raise CorpusQueryError(f"{key} is required")
+    return args[key]
+
+
 def _corpus_video_id(args: dict[str, Any]) -> str:
-    video_id = args["video_id"]
+    video_id = _required(args, "video_id")
     if not isinstance(video_id, str) or not is_valid_video_id(video_id):
         raise CorpusQueryError(f"video_id must be an 11-character YouTube id, got {video_id!r}")
     return video_id
 
 
 def _seconds(value: Any, name: str) -> float:
-    if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or not math.isfinite(value) or value < 0):
-        raise CorpusQueryError(f"{name} must be a finite number of seconds >= 0, got {value!r}")
-    return float(value)
+    message = f"{name} must be a finite number of seconds >= 0, got {value!r}"
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise CorpusQueryError(message)
+    try:
+        seconds = float(value)   # an int past float range raises OverflowError
+    except OverflowError as e:
+        raise CorpusQueryError(message) from e
+    if not math.isfinite(seconds) or seconds < 0:
+        raise CorpusQueryError(message)
+    return seconds
 
 
 def _fit_response(items: list, key: str) -> tuple[list, bool]:
@@ -2953,8 +2971,8 @@ class YangerMCPServer:
     async def _get_transcript_segment(self, args: dict[str, Any]) -> dict[str, Any]:
         try:
             video_id = _corpus_video_id(args)
-            start = _seconds(args["start"], "start")
-            end = _seconds(args["end"], "end")
+            start = _seconds(_required(args, "start"), "start")
+            end = _seconds(_required(args, "end"), "end")
             if end <= start:
                 raise CorpusQueryError(f"end ({end:g}) must be greater than start ({start:g})")
             max_segments, clamped = _corpus_count(args, "max_segments", SEGMENT_DEFAULT_MAX,
@@ -2980,6 +2998,9 @@ class YangerMCPServer:
                     "message": "the cached transcript JSON cannot be read as segments"}
 
         segments = found["segments"]
+        if not segments:   # the search index calls this case 'no_segments' too
+            return {"error": "no_segments", "video_id": video_id,
+                    "message": "the cached transcript has no segments"}
         # [start, end) overlap; a 0-duration segment matches when it starts inside.
         matched = [s for s in segments if s["start"] < end
                    and (s["start"] + s["duration"] > start or s["start"] >= start)]

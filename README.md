@@ -565,7 +565,8 @@ async def connect_yanger():
 `get_video` read the local cache only (the same views as `yanger table`): no sign-in, no quota, no
 network. Lists are capped (500 watch rows, 1000 segments, about 50,000 characters per response)
 and say `truncated` with a reason when cut. `corpus_stats` counts only cached statuses: transient
-fetch failures are retried, not cached, so its notes point to the daily-transcripts log. A
+fetch failures are retried, not cached, so its notes point to the daily-transcripts log (legacy
+cached `ERROR: <message>` statuses all count as one `ERROR` kind). A
 transcript that is not cached is an error naming `get_transcript`. `get_video` has no stored
 analyses yet; they join it when roadmap 4.6 adds the analyses store.
 

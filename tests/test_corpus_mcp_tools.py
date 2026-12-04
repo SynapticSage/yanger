@@ -134,6 +134,33 @@ async def test_failures_by_kind_and_index_state(server, cache):
     assert any("transient" in n.lower() and "legacy" in n for n in res["notes"])
 
 
+async def test_legacy_error_messages_share_one_kind(server, cache):
+    # Before transient failures stopped being cached, each row stored 'ERROR: <message>';
+    # one kind per message would make the status dicts grow with the corpus.
+    cache.cache_transcript(IDS[3], None, None, None, False,
+                           f"ERROR: Could not retrieve https://youtu.be/{IDS[3]}")
+    cache.cache_transcript(IDS[4], None, None, None, False, "ERROR: timed out")
+    res = await server._handle_tool("corpus_stats", {})
+    assert res["failures_by_kind"] == {"NOT_AVAILABLE": 1, "ERROR": 3}
+    assert res["by_transcript_status"] == {"SUCCESS": 1, "NOT_AVAILABLE": 1, "ERROR": 3}
+    assert res["queue_depth"]["corpus"] == 3
+    assert any("ERROR: <message>" in n for n in res["notes"])
+
+
+def test_corpus_reads_share_one_snapshot(cache):
+    # corpus_stats and get_video run several SELECTs; a write between them (the daily
+    # transcript job) must not make one response disagree with itself.
+    from contextlib import closing
+    from yanger.mcp_server import _corpus_connect
+    with closing(_corpus_connect(cache.db_path)) as conn:
+        before = conn.execute("SELECT COUNT(*) FROM video_transcripts").fetchone()[0]
+        cache.cache_transcript(OUTSIDE, None, None, None, False, "NOT_AVAILABLE")
+        after = conn.execute("SELECT COUNT(*) FROM video_transcripts").fetchone()[0]
+    assert after == before
+    with closing(_corpus_connect(cache.db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM video_transcripts").fetchone()[0] == before + 1
+
+
 async def test_corpus_stats_empty_cache_is_visible(empty_server):
     res = await empty_server._handle_tool("corpus_stats", {})
     assert res["videos_total"] == 0 and res["by_transcript_status"] == {}
@@ -193,10 +220,25 @@ async def test_segment_errors(server, cache):
     {"start": 4, "end": 4}, {"start": 5, "end": 1}, {"start": -1, "end": 3},
     {"start": True, "end": 3}, {"start": 0, "end": float("inf")}, {"start": "0", "end": 3},
     {"start": 0, "end": 3, "video_id": "bad id"}, {"start": 0, "end": 3, "max_segments": 0},
+    {"end": 3}, {"start": 0}, {"start": 10**400, "end": 3}, {"start": 0, "end": -10**400},
 ])
 async def test_segment_bad_args(server, args):
     res = await server._handle_tool("get_transcript_segment", {"video_id": IDS[0], **args})
     assert res["error"] == "bad_query"
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("get_transcript_segment", {"start": 0, "end": 3}), ("get_video", {})])
+async def test_missing_video_id_is_bad_query(server, tool, args):
+    res = await server._handle_tool(tool, args)
+    assert res["error"] == "bad_query" and "video_id" in res["message"]
+
+
+async def test_segment_empty_transcript_says_no_segments(server, cache):
+    cache.cache_transcript(OUTSIDE, None, '{"segments": []}', "en", False, "SUCCESS")
+    res = await server._handle_tool("get_transcript_segment",
+                                    {"video_id": OUTSIDE, "start": 0, "end": 5})
+    assert res["error"] == "no_segments" and res["video_id"] == OUTSIDE
 
 
 async def test_segment_limit_and_response_caps(server, monkeypatch):
