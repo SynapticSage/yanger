@@ -363,6 +363,9 @@ Channel: [[Some Channel]]
 - Uses `youtube-transcript-api` library (no YouTube API quota)
 - Compressed storage saves ~70% space
 - Some videos don't have transcripts (cached as "NOT_AVAILABLE")
+- `batch_fetch_transcripts` paces itself: between two fetches it waits a random 8–40 s
+  (`transcripts.fetch_gap_min_seconds` / `fetch_gap_max_seconds`), and it stops at the first
+  `IP_BLOCKED`, reporting `"stopped": "ip_blocked"`, since further requests only extend a block
 
 ### Transcript Proxy (`yanger proxy`)
 

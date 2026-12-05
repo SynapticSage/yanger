@@ -41,6 +41,8 @@ SETTABLE: Dict[str, str] = {
     "youtube.client_secrets_file": NEXT_START,
     "youtube.token_file": NEXT_START,
     "mcp.allow_custom_commands": MCP_START,
+    "transcripts.fetch_gap_min_seconds": MCP_START,
+    "transcripts.fetch_gap_max_seconds": MCP_START,
 }
 
 # Fields in Settings that no code reads (the cache, for one, is built without settings).
@@ -56,7 +58,9 @@ UNUSED = frozenset({
 
 ALIASES = {"transcript_command": "transcripts.transcript_command"}
 CHOICES = {"transcripts.proxy.type": ("generic", "webshare")}
-BOUNDS = {"cache.auto_fetch_batch_size": (1, 50)}  # the API takes at most 50 ids a call
+BOUNDS = {"cache.auto_fetch_batch_size": (1, 50),  # the API takes at most 50 ids a call
+          "transcripts.fetch_gap_min_seconds": (0, 3600),
+          "transcripts.fetch_gap_max_seconds": (0, 3600)}
 SECRETS = frozenset({"transcripts.proxy.webshare_password"})
 URL_KEYS = frozenset({"transcripts.proxy.http_url", "transcripts.proxy.https_url"})
 

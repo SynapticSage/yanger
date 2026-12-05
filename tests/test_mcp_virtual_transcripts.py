@@ -78,11 +78,12 @@ async def test_batch_limit_counts_only_new_fetches_so_daily_runs_advance(server)
 @pytest.mark.asyncio
 async def test_transient_failure_counts_toward_limit_and_stays_remaining(server):
     pid = await _history_id(server)
-    server.transcript_fetcher.fetch_transcript.side_effect = lambda vid: (None, "IP_BLOCKED")
+    # A transient ERROR (an IP_BLOCKED stops the batch at once: tests/test_fetch_pacing.py).
+    server.transcript_fetcher.fetch_transcript.side_effect = lambda vid: (None, "ERROR: x")
 
     result = await server._batch_fetch_transcripts({"playlist_id": pid, "limit": 3})
 
-    assert result["failed_count"] == 3  # bounded: a block can't burn the whole list
+    assert result["failed_count"] == 3  # bounded: failures can't burn the whole list
     assert result["remaining_count"] == len(IDS)  # nothing cached, all retried later
 
 

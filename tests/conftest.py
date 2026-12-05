@@ -224,3 +224,12 @@ def fake_api_client():
     """Shared faithful YouTubeAPIClient double (see tests/fakes.py)."""
     from fakes import FakeYouTubeAPIClient
     return FakeYouTubeAPIClient()
+
+
+@pytest.fixture(autouse=True)
+def paused(monkeypatch):
+    """batch_fetch_transcripts' gaps between fetches are recorded here, never slept, so no
+    test waits on the default 8-40 s pacing. A test asks for `paused` to read them."""
+    record: List[float] = []
+    monkeypatch.setattr("yanger.mcp_server._pause", record.append, raising=False)
+    return record

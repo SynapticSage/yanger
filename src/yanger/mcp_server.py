@@ -17,11 +17,13 @@ import asyncio
 import json
 import logging
 import math
+import random
 import re
 import sqlite3
 import subprocess
 import shutil
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -518,6 +520,8 @@ def _fit_response(items: list, key: str) -> tuple[list, bool]:
 # Opt-in only: without them batch_fetch_transcripts keeps playlist order and never reads these.
 
 BACKFILL_ORDERS = ("playlist", "recent", "score")
+# The pause between two fetches of one batch call (tests replace it to record, not sleep).
+_pause = time.sleep
 BACKFILL_FILTERS = ("skip_shorts", "skip_music")
 SHORT_MAX_SECONDS = 60   # Shorts may run to 3 min since Oct 2024; 60 s errs toward fetching
 HALF_LIFE_DAYS = 90      # recency halves every 90 days before the newest watch
@@ -1292,7 +1296,11 @@ class YangerMCPServer:
                                 "not use YouTube API quota. Results are cached; the result "
                                 "reports how many videos still lack a transcript and, when "
                                 "opted in, a 'queue' report: what was excluded, what could not "
-                                "be judged (unknown duration / channel) and the rules used.",
+                                "be judged (unknown duration / channel) and the rules used. "
+                                "Paced: a random 8-40 s gap (configurable) between fetches, "
+                                "so a call of N fetches takes minutes; it stops at the first "
+                                "IP_BLOCKED ('stopped': 'ip_blocked'), and then a retry only "
+                                "extends the block.",
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -3362,6 +3370,20 @@ class YangerMCPServer:
                                    f"the queue ({e}); nothing was fetched. Retry, or call "
                                    f"without order_by/filter/pin_channel for playlist order."}
 
+        # Pacing: a random gap between two fetches, never before the first, and a stop at
+        # the first IP block, since every further request would only extend the block.
+        settings = self._settings or load_settings()
+        self._settings = settings
+        gap = (settings.transcripts.fetch_gap_min_seconds,
+               settings.transcripts.fetch_gap_max_seconds)
+        if not 0 <= gap[0] <= gap[1]:
+            return {"error": "bad_config", "playlist_id": playlist_id,
+                    "message": f"transcripts.fetch_gap_min_seconds ({gap[0]}) and "
+                               f"fetch_gap_max_seconds ({gap[1]}) must satisfy "
+                               f"0 <= min <= max; nothing was fetched"}
+        paused = 0.0
+        stopped = None
+
         # Fetch transcripts
         fetched = []
         skipped = []
@@ -3377,6 +3399,11 @@ class YangerMCPServer:
                 if cached and not should_refetch(cached.get("fetch_status")):
                     skipped.append(video_id)
                     continue
+
+            if fetched or failed:   # a request already went out in this call
+                wait = random.uniform(*gap)
+                _pause(wait)
+                paused += wait
 
             # Fetch + apply the shared cache-write policy (SUCCESS cached; terminal
             # NOT_AVAILABLE cached; transient IP_BLOCKED/ERROR left uncached for retry).
@@ -3394,6 +3421,9 @@ class YangerMCPServer:
                     "video_id": video_id,
                     "reason": status,
                 })
+                if status == "IP_BLOCKED":
+                    stopped = "ip_blocked"
+                    break
 
         statuses = self.cache.get_transcript_statuses(video_ids)
         remaining = sum(1 for v in video_ids if should_refetch(statuses.get(v)))
@@ -3409,7 +3439,12 @@ class YangerMCPServer:
             "message": (f"Fetched {len(fetched)} transcripts, skipped {len(skipped)} cached, "
                         f"{len(failed)} failed; {remaining} of {len(video_ids)} videos "
                         f"still without a final transcript status"),
+            "pacing": {"gap_seconds": list(gap), "paused_seconds": round(paused, 1)},
         }
+        if stopped:
+            result["stopped"] = stopped
+            result["message"] += ("; stopped at the first IP_BLOCKED: YouTube is blocking this "
+                                  "IP, so the rest wait for a later run. Do not retry now.")
         if queue is not None:
             # After this call's fetches: what a later call with the same arguments can fetch.
             queue["eligible_remaining"] = sum(1 for v in order if should_refetch(statuses.get(v)))

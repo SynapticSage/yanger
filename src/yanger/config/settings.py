@@ -102,6 +102,10 @@ class TranscriptSettings:
     export_json: bool = True  # Export JSON files with timestamps
     languages: list = field(default_factory=lambda: ["en"])  # Preferred languages
     proxy: ProxySettings = field(default_factory=ProxySettings)  # Proxy configuration
+    # batch_fetch_transcripts waits a random number of seconds in
+    # [min, max] between two fetches, so requests do not arrive back-to-back.
+    fetch_gap_min_seconds: int = 8
+    fetch_gap_max_seconds: int = 40
     # External shell command run by `:transcript` against the current video.
     # Supports {url}/{id} placeholders; empty = unset (see resolve_transcript_command).
     transcript_command: str = ""

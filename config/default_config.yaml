@@ -68,6 +68,10 @@ transcripts:
   #   transcript_command: "summarize {url}"
   #   transcript_command: "yeet {url} | fabric -sp summarize"
   transcript_command: ""
+  # batch_fetch_transcripts waits a random number of seconds in [min, max] between two
+  # fetches, and stops at the first IP_BLOCKED. 0 and 0 turns the gap off.
+  fetch_gap_min_seconds: 8
+  fetch_gap_max_seconds: 40
 
 youtube:
   # Leave empty to auto-resolve to ~/.config/yanger/{client_secret,token}.json

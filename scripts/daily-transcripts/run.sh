@@ -73,7 +73,9 @@ mcp__yanger__batch_fetch_transcripts,mcp__yanger__get_transcript"
 
 # Neutral cwd: keep this repo's hooks and CLAUDE.md out of the test run. No built-in
 # tools (--tools ""); only the read/transcript MCP tools are allowed.
-(cd "$HOME/.yanger" && claude -p "$PROMPT" --model "$MODEL" \
+# The batch pauses 8-40 s between fetches (transcripts.fetch_gap_*), so one call can take
+# about ten minutes; MCP_TOOL_TIMEOUT (ms) keeps the client from giving up on it.
+(cd "$HOME/.yanger" && MCP_TOOL_TIMEOUT=1800000 claude -p "$PROMPT" --model "$MODEL" \
     --strict-mcp-config --mcp-config "$MCP_CONFIG" \
     --tools "" --allowedTools "$ALLOWED" --output-format json) |
     "$REPO/.venv/bin/python" -I -c '

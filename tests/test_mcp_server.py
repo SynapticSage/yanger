@@ -1113,7 +1113,8 @@ class TestTransientTranscriptCaching:
 
     def test_only_terminal_failures_cached(self, mcp_server):
         mcp_server.cache.get_virtual_videos = MagicMock(
-            return_value=[{"video_id": "vBlocked"}, {"video_id": "vGone"}]
+            # vGone first: a batch stops at its first IP_BLOCKED (fetch pacing).
+            return_value=[{"video_id": "vGone"}, {"video_id": "vBlocked"}]
         )
         mcp_server.cache.get_transcript = MagicMock(return_value=None)  # nothing cached yet
         mcp_server.cache.cache_transcript = MagicMock()
