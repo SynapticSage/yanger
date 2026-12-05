@@ -1286,16 +1286,20 @@ class PersistentCache:
 
         logger.debug(f"Cached transcript for video {video_id} (status: {fetch_status})")
 
-    def export_transcript(self, video_id: str, directory: Path) -> Tuple[bool, Optional[str]]:
+    def export_transcript(self, video_id: str, directory: Path, *, export_txt: bool = True,
+                          export_json: bool = True) -> Tuple[bool, Optional[str]]:
         """Export transcript to text and JSON files.
 
         Args:
             video_id: YouTube video ID
             directory: Export directory path
+            export_txt: write <id>.txt when the cached row has text
+            export_json: write <id>.json when the cached row has JSON
 
         Returns:
-            Tuple of (success, error_message)
+            Tuple of (success, error_message); a failure after a file was written names it
         """
+        written = []
         try:
             # Get transcript from cache
             transcript_data = self.get_transcript(video_id)
@@ -1306,16 +1310,17 @@ class PersistentCache:
             directory.mkdir(parents=True, exist_ok=True)
 
             # Export plain text
-            if transcript_data['transcript_text']:
+            if export_txt and transcript_data['transcript_text']:
                 from .core.transcript_fetcher import TranscriptFetcher
                 text = TranscriptFetcher.decompress_transcript(transcript_data['transcript_text'])
                 txt_path = directory / f"{video_id}.txt"
                 with open(txt_path, 'w', encoding='utf-8') as f:
                     f.write(text)
+                written.append(txt_path.name)
                 logger.info(f"Exported transcript text to {txt_path}")
 
             # Export JSON
-            if transcript_data['transcript_json']:
+            if export_json and transcript_data['transcript_json']:
                 json_path = directory / f"{video_id}.json"
                 with open(json_path, 'w', encoding='utf-8') as f:
                     f.write(transcript_data['transcript_json'])
@@ -1324,8 +1329,9 @@ class PersistentCache:
             return True, None
 
         except Exception as e:
-            logger.error(f"Error exporting transcript for {video_id}: {e}")
-            return False, str(e)
+            error = f"{e} (already wrote {', '.join(written)})" if written else str(e)
+            logger.error(f"Error exporting transcript for {video_id}: {error}")
+            return False, error
 
     def get_transcript_status(self, video_id: str) -> Optional[str]:
         """Check if transcript is cached and get its status.
