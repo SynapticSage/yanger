@@ -350,6 +350,48 @@ yanger fetch-metadata
 - Pagination for large playlists (7000+ videos)
 - Works offline with cached content
 
+### Data tables (`yanger table`)
+
+Flat tables of what you watch, for pandas, DuckDB or a spreadsheet. Read from the cache
+only (no API calls); ad impressions are left out.
+
+```bash
+yanger table                                  # videos, printed as a table (TSV when piped)
+yanger table watches -o watches.parquet       # one row per watch
+yanger table channels --sort 'watch_count desc' -n 20
+yanger table --where "watch_count >= 3 AND channel LIKE '%talk%'" -o rewatched.csv
+yanger table --columns +duration,+transcript -o corpus.jsonl
+```
+
+| Table | One row per | Default columns |
+|-------|-------------|-----------------|
+| `videos` (default) | video watched or in an imported playlist | video_id, title, channel, url, first_watched, last_watched, watch_count, playlists, transcript_status |
+| `watches` | watch in your Takeout history | watched_at, video_id, title, channel, url, transcript_status |
+| `channels` | channel name | channel, channel_id, url, video_count, watch_count, first_watched, last_watched, transcript_count |
+
+- `--columns a,b` replaces the defaults; `--columns +a,+b` adds to them. Extra columns:
+  videos has channel_id, duration, description, transcript_language, transcript (the
+  caption text); watches has channel_id, duration, transcript. An unknown name lists them all.
+- `--where` is a SQL expression over the table's columns. It may not contain `;`,
+  comments, subqueries (`SELECT`, `WITH`, `VALUES`, or `IN` without a parenthesised list)
+  or a `)` that closes the filter, and it runs on a read-only connection that may read
+  only what the tables read and, on Python 3.11+, build no value over 10 MB.
+- `--sort` takes `column [asc|desc]`, comma-separated. Defaults: videos by last_watched
+  (newest first), watches by watched_at (newest first), channels by watch_count.
+- `-o` picks the format from the suffix: `.csv`, `.tsv`, `.jsonl` or `.parquet`.
+  Parquet needs pyarrow: `pip install 'yanger[parquet]'`.
+- Times are UTC ISO 8601. playlists lists active imported playlists, separated by `; `.
+  transcript_status is SUCCESS, NOT_AVAILABLE, ERROR or NOT_FETCHED.
+- Channels are grouped by display name, so a renamed channel shows as two rows, and
+  videos with no known channel form one row with an empty channel.
+- The watch columns come from Takeout watch history. Until `yanger takeout` has imported
+  it, first_watched and last_watched are blank, watch_count is 0, the watches table is
+  empty, and every run says so on stderr.
+
+Each table is a SQL view in the cache db (`view_videos`, `view_watches`,
+`view_channels`), created when yanger opens the cache, so you can also query them
+directly with `sqlite3 ~/.cache/yanger/cache.db`.
+
 ### Automated Data Sync (`yanger sync`)
 
 `yanger sync` is the automated version of the Takeout import above: it drives Google
@@ -509,10 +551,38 @@ async def connect_yanger():
 | `search_videos` | Search across all playlists |
 | `get_transcript` | Fetch video transcript |
 | `search_transcripts` | Search within transcripts |
+| `batch_fetch_transcripts` | Fetch a playlist's missing transcripts, `limit` at a time; optional `order_by` / `filter` / `pin_channel` queue |
+| `query_table` | Query the `yanger table` tables (videos, watches, channels) from the cache; no auth, at most 500 rows |
+| `corpus_stats` | Videos by transcript status, coverage, fetch queue, failures by kind, watch-history totals |
+| `get_transcript_segment` | Cached caption segments of one video between two timestamps |
+| `list_watch_events` | Watches newest first, filtered by `since` (ISO date/time) and `channel` |
+| `get_video` | One video's metadata, transcript status and watch times in one call |
 | `find_duplicates` | Find duplicate videos |
 | `analyze_playlist` | Get playlist statistics |
 | `fabric_analyze` | Analyze video with Fabric patterns (the client's model via MCP sampling, or local Fabric) |
 | `check_quota` | Check API quota usage |
+
+**Corpus tools (roadmap 4.9)**: `corpus_stats`, `get_transcript_segment`, `list_watch_events` and
+`get_video` read the local cache only (the same views as `yanger table`): no sign-in, no quota, no
+network. Lists are capped (500 watch rows, 1000 segments, about 50,000 characters per response)
+and say `truncated` with a reason when cut. `corpus_stats` counts only cached statuses: transient
+fetch failures are retried, not cached, so its notes point to the daily-transcripts log (legacy
+cached `ERROR: <message>` statuses all count as one `ERROR` kind). A
+transcript that is not cached is an error naming `get_transcript`. `get_video` has no stored
+analyses yet; they join it when roadmap 4.6 adds the analyses store.
+
+**Backfill queue (roadmap 4.7)**: `batch_fetch_transcripts` fetches in playlist order unless you
+opt in. `order_by: "recent"` puts the newest watch first; `"score"` ranks by recency (halves every
+90 days) + rewatches (capped at 5 watches) + channel affinity (watched videos of the channel), each
+0..1, from the watch history `yanger takeout` imports. `filter: ["skip_shorts", "skip_music"]`
+skips Shorts (cached duration <= 60 s, or `#shorts` in the title) and music (channel name ending
+in ` - Topic` or `VEVO`; YouTube's category is not cached). `pin_channel` fetches one channel first.
+Skipped videos are counted in the result's `queue.excluded`, never fetched; videos that cannot be
+judged (no cached duration: run `yanger fetch-metadata`; no channel) are kept, counted in
+`queue.unknown` and named in `queue.warnings`, which also says when watch history is empty or a
+pin matched nothing. Counts cover the videos the call may fetch (every video with
+`skip_cached: false`). The daily-transcripts job (`scripts/daily-transcripts/run.sh`) uses `score`
+with both filters, and stops ("backfill complete") once only Shorts and music lack a transcript.
 
 **Resources and prompts**: clients that browse MCP resources see `yanger://playlists`,
 `yanger://playlists/{id}`, `yanger://transcripts` and `yanger://transcripts/{video_id}`, and each

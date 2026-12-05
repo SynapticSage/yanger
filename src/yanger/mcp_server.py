@@ -16,7 +16,9 @@ This module reuses existing yanger components:
 import asyncio
 import json
 import logging
+import math
 import re
+import sqlite3
 import subprocess
 import shutil
 import sys
@@ -26,6 +28,7 @@ from types import SimpleNamespace
 from typing import Any, Optional, List
 from urllib.parse import unquote
 from dataclasses import asdict
+from datetime import datetime, timezone
 
 try:
     from mcp.server import Server
@@ -73,6 +76,7 @@ from .auth import YouTubeAuth, resolve_token_file, resolve_client_secrets_file
 from .api_client import YouTubeAPIClient, QuotaExceededError
 from .cache import PersistentCache
 from .core.transcript_fetcher import (
+    TERMINAL_TRANSCRIPT_STATUSES,
     TranscriptFetcher,
     fetch_and_cache_transcript,
     should_refetch,
@@ -89,6 +93,7 @@ from .operation_history import (
     DeleteVideosOperation,
 )
 from .statistics import PlaylistAnalyzer
+from . import table_views
 
 
 logger = logging.getLogger(__name__)
@@ -111,6 +116,25 @@ FABRIC_BATCH_CONCURRENCY = 4
 # (per-video mode is N sequential subprocesses x the capture timeout).
 CUSTOM_COMMAND_MAX_VIDEOS = 5
 CUSTOM_COMMAND_MAX_OUTPUT_CHARS = 20000  # default per-stream (stdout/stderr) truncation
+
+# query_table (roadmap 4.2): rows per call (larger limits are clamped), characters per text
+# cell, characters of row JSON per response (rows past it are left out), and a deadline after
+# which the query is interrupted.
+QUERY_TABLE_DEFAULT_ROWS = 50
+QUERY_TABLE_MAX_ROWS = 500
+QUERY_TABLE_MAX_CELL_CHARS = 2000
+QUERY_TABLE_MAX_RESPONSE_CHARS = 50000
+QUERY_TABLE_DEADLINE_S = 10
+
+# Corpus tools (roadmap 4.9): rows per list call (larger limits are clamped), segments per
+# get_transcript_segment call, watch times per get_video, and characters of list JSON per
+# response, measured as call_tool sends it (entries past it are left out).
+CORPUS_DEFAULT_ROWS = 50
+CORPUS_MAX_ROWS = 500
+SEGMENT_DEFAULT_MAX = 200
+SEGMENT_MAX = 1000
+GET_VIDEO_MAX_WATCHES = 20
+CORPUS_MAX_RESPONSE_CHARS = QUERY_TABLE_MAX_RESPONSE_CHARS
 
 # The one-field form an elicitation-capable client shows before a gated action. Requiring the box
 # to be ticked (on top of the client's "accept") makes an empty or partial answer a refusal.
@@ -166,6 +190,512 @@ def _one_line(text: Any, limit: int = 120) -> str:
     all whitespace so it cannot fake extra server-written lines, then truncate."""
     flat = " ".join(str(text).split())
     return flat if len(flat) <= limit else flat[: limit - 3] + "..."
+
+# ----- Corpus tools (roadmap 4.9): reads of the cache's 4.2 views ----------------------------
+# Each function takes the cache db path, opens its own query-only connection, never writes and
+# never touches the network. They read view_videos / view_watches (so they agree with `yanger
+# table` and query_table) plus video_transcripts and transcript_fts_state, and never select a
+# view's transcript column (it concatenates whole transcripts and is slow).
+
+class CorpusQueryError(ValueError):
+    """A corpus-tool argument the caller can fix; reported as bad_query."""
+
+
+CORPUS_TRANSIENT_NOTE = (
+    "Transient fetch failures (IP_BLOCKED, ERROR) are retried and no longer cached, so new ones "
+    "are not counted here; see the daily-transcripts log. ERROR / IP_BLOCKED rows that do "
+    "appear are legacy, cached before that rule, and count in failures_by_kind and "
+    "queue_depth.corpus; legacy 'ERROR: <message>' statuses are all counted as ERROR.")
+CORPUS_NOTES = (
+    CORPUS_TRANSIENT_NOTE,
+    "queue_depth.corpus: videos watched or in an imported playlist without a final transcript "
+    "status (SUCCESS or NOT_AVAILABLE). queue_depth.history: only 'History (Imported)', counted "
+    "as scripts/daily-transcripts/run.sh counts it.",
+    "index.pending: SUCCESS transcripts not in the search index yet (the next search_transcripts "
+    "call indexes them); index.errors: SUCCESS transcripts the index could not use, by kind.",
+    "transcripts_outside_corpus: cached transcripts of videos neither watched nor in an imported "
+    "playlist; with the cached statuses above they add up to every cached transcript.",
+)
+NOT_IN_CORPUS = "not in watch history or imported playlists"
+
+
+def _corpus_connect(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA query_only = ON")
+    # sqlite3 opens no transaction for SELECTs, so under WAL each statement would read its
+    # own snapshot; one read transaction keeps a response's counts consistent.
+    conn.execute("BEGIN")
+    return conn
+
+
+def _parse_segments(transcript_json: Optional[str]) -> tuple[Optional[list], Optional[str]]:
+    """({start, duration, text} per segment, None), or (None, 'no_json' / 'bad_json').
+
+    cache._segments_from_json drops duration, which the overlap rule needs, so this parses
+    the same TranscriptData JSON itself. A missing duration counts as 0.
+    """
+    if transcript_json is None:
+        return None, "no_json"
+    segments = []
+    try:
+        for seg in json.loads(transcript_json)["segments"]:
+            if not isinstance(seg, dict):
+                raise TypeError("segment is not an object")
+            start, text = seg["start"], seg["text"]
+            duration = seg["duration"] if "duration" in seg else 0
+            if (not isinstance(text, str) or isinstance(start, bool) or isinstance(duration, bool)
+                    or not isinstance(start, (int, float))
+                    or not isinstance(duration, (int, float))):
+                raise TypeError("segment start / duration / text has the wrong type")
+            segments.append({"start": float(start), "duration": float(duration), "text": text})
+    except (ValueError, KeyError, TypeError) as e:
+        logger.debug(f"Unreadable transcript JSON: {e!r}")
+        return None, "bad_json"
+    return segments, None
+
+
+def corpus_stats(db_path: Path) -> dict[str, Any]:
+    """Coverage, queue depth and failures by kind over view_videos, plus watch_events totals."""
+    with closing(_corpus_connect(db_path)) as conn:
+        # Legacy rows store 'ERROR: <message>'; one kind per message would grow without bound.
+        by_status = dict(conn.execute("""
+            SELECT CASE WHEN transcript_status LIKE 'ERROR%' THEN 'ERROR'
+                        ELSE transcript_status END, COUNT(*)
+            FROM view_videos GROUP BY 1""").fetchall())
+        # Verbatim from scripts/daily-transcripts/run.sh remaining(), so the two agree.
+        history_queue = conn.execute("""SELECT count(*) FROM virtual_videos v
+            JOIN virtual_playlists p ON p.id = v.playlist_id
+            LEFT JOIN video_transcripts t ON t.video_id = v.video_id
+                 AND t.fetch_status IN ('SUCCESS','NOT_AVAILABLE')
+            WHERE p.title = 'History (Imported)' AND t.video_id IS NULL""").fetchone()[0]
+        # As search_transcript_segments counts errors, and index_pending_transcripts' pending rule.
+        index_errors = dict(conn.execute("""
+            SELECT s.error, COUNT(*) FROM transcript_fts_state s
+            JOIN video_transcripts t ON t.video_id = s.video_id AND t.fetch_status = 'SUCCESS'
+            WHERE s.error IS NOT NULL GROUP BY s.error""").fetchall())
+        index_pending = conn.execute("""
+            SELECT COUNT(*) FROM video_transcripts t
+            LEFT JOIN transcript_fts_state s ON s.video_id = t.video_id
+            WHERE t.fetch_status = 'SUCCESS'
+              AND (s.video_id IS NULL OR s.fetched_at IS NOT t.fetched_at)""").fetchone()[0]
+        # The same id set as view_videos' ids CTE.
+        outside = conn.execute("""
+            SELECT COUNT(*) FROM video_transcripts WHERE video_id NOT IN (
+                SELECT video_id FROM watch_events WHERE is_ad = 0
+                UNION SELECT video_id FROM virtual_videos)""").fetchone()[0]
+        watches, first, last, channels = conn.execute("""
+            SELECT COUNT(*), MIN(watched_at), MAX(watched_at),
+                   COUNT(DISTINCT NULLIF(channel_title, ''))
+            FROM watch_events WHERE is_ad = 0""").fetchone()
+        ads = conn.execute("SELECT COUNT(*) FROM watch_events WHERE is_ad = 1").fetchone()[0]
+
+    total = sum(by_status.values())
+    success = by_status.get("SUCCESS", 0)
+    final = success + sum(n for s, n in by_status.items() if s in TERMINAL_TRANSCRIPT_STATUSES)
+    return {
+        "videos_total": total,
+        "by_transcript_status": by_status,
+        "coverage": {"success": success, "final": final,
+                     "success_pct": round(100 * success / total, 1) if total else None},
+        "queue_depth": {"corpus": sum(n for s, n in by_status.items() if should_refetch(s)),
+                        "history": history_queue},
+        "failures_by_kind": {s: n for s, n in by_status.items()
+                             if s not in ("SUCCESS", "NOT_FETCHED")},
+        "index": {"errors": index_errors, "pending": index_pending},
+        "transcripts_outside_corpus": outside,
+        "watch_events": {"watches": watches, "ad_impressions": ads, "first": first,
+                         "last": last, "channels_watched": channels},
+        "notes": list(CORPUS_NOTES),
+        "warnings": [table_views.WATCH_EVENTS_EMPTY] if watches == 0 else [],
+    }
+
+
+def read_transcript_segments(db_path: Path, video_id: str) -> dict[str, Any]:
+    """{status (None when not cached), language, segments, parse_error} of one transcript."""
+    with closing(_corpus_connect(db_path)) as conn:
+        row = conn.execute(
+            "SELECT fetch_status, language, transcript_json FROM video_transcripts "
+            "WHERE video_id = ?", (video_id,)).fetchone()
+    if row is None:
+        return {"status": None, "language": None, "segments": None, "parse_error": None}
+    status, language, transcript_json = row
+    segments, parse_error = (_parse_segments(transcript_json) if status == "SUCCESS"
+                             else (None, None))
+    return {"status": status, "language": language, "segments": segments,
+            "parse_error": parse_error}
+
+
+def normalise_since(since: Any) -> str:
+    """An ISO date or datetime as stored in watch_events.watched_at (UTC, seconds, '+00:00').
+
+    A date is midnight, a naive time is UTC, and a trailing 'Z' is accepted on Python 3.10
+    (whose fromisoformat rejects it). Raises CorpusQueryError otherwise.
+    """
+    hint = "since must be an ISO date or datetime, e.g. 2025-01-31 or 2025-01-31T08:00:00+01:00"
+    if not isinstance(since, str) or not since.strip():
+        raise CorpusQueryError(f"{hint}; got {since!r}")
+    text = since.strip()
+    if text[-1] in "Zz":
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError as e:
+        raise CorpusQueryError(f"{hint}; got {since!r}") from e
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+
+
+def list_watch_events(db_path: Path, since: Optional[str], channel: Optional[str],
+                      limit: int) -> tuple[list[dict[str, Any]], int]:
+    """view_watches rows newest first (ads excluded), and the non-ad watch_events count.
+
+    since is already normalised; channel matches the display name ignoring case, or the
+    channel id exactly (no substring match).
+    """
+    clauses, params = [], []
+    if since is not None:
+        clauses.append("watched_at >= ?")
+        params.append(since)
+    if channel is not None:
+        clauses.append("(channel = ? COLLATE NOCASE OR channel_id = ?)")
+        params += [channel, channel]
+    sql = ("SELECT watched_at, video_id, title, channel, channel_id, url, transcript_status "
+           "FROM view_watches" + (" WHERE " + " AND ".join(clauses) if clauses else "")
+           + " ORDER BY watched_at DESC, video_id LIMIT ?")
+    with closing(_corpus_connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = [dict(r) for r in conn.execute(sql, (*params, limit)).fetchall()]
+        watch_count = conn.execute(
+            "SELECT COUNT(*) FROM watch_events WHERE is_ad = 0").fetchone()[0]
+    return rows, watch_count
+
+
+def get_video_record(db_path: Path, video_id: str, max_watches: int,
+                     max_description: int) -> Optional[dict[str, Any]]:
+    """Metadata, transcript status and watch times of one video; None when nothing is known.
+
+    Metadata is the view_videos row (minus transcript); a video only in the playlist cache
+    (the videos table, which view_videos does not read) falls back to that row, with a
+    warning. fetched_at_local is the transcript fetch time in local time without an offset,
+    unlike watched_at (UTC).
+    """
+    with closing(_corpus_connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        cols = [r["name"] for r in conn.execute('PRAGMA table_info("view_videos")')
+                if r["name"] != "transcript"]
+        row = conn.execute(
+            f'SELECT {", ".join(chr(34) + c + chr(34) for c in cols)} FROM view_videos '
+            "WHERE video_id = ?", (video_id,)).fetchone()
+        source = "view_videos" if row is not None else None
+        if row is None:
+            row = conn.execute("""
+                SELECT id AS video_id, title, channel_title AS channel,
+                       'https://www.youtube.com/watch?v=' || id AS url, playlist_id,
+                       duration, description, published_at, view_count, cached_at
+                FROM videos WHERE id = ? ORDER BY cached_at DESC, playlist_item_id LIMIT 1
+            """, (video_id,)).fetchone()
+            source = "playlist_cache" if row is not None else None
+        t = conn.execute(
+            "SELECT fetch_status, language, auto_generated, fetched_at, transcript_json "
+            "FROM video_transcripts WHERE video_id = ?", (video_id,)).fetchone()
+        state = conn.execute("SELECT fetched_at, error FROM transcript_fts_state "
+                             "WHERE video_id = ?", (video_id,)).fetchone()
+        watches = [r[0] for r in conn.execute(
+            "SELECT watched_at FROM watch_events WHERE video_id = ? AND is_ad = 0 "
+            "ORDER BY watched_at DESC LIMIT ?", (video_id, max_watches + 1))]
+        watch_count = conn.execute("SELECT COUNT(*) FROM watch_events "
+                                   "WHERE video_id = ? AND is_ad = 0", (video_id,)).fetchone()[0]
+        all_watches = conn.execute(
+            "SELECT COUNT(*) FROM watch_events WHERE is_ad = 0").fetchone()[0]
+    if row is None and t is None:
+        return None
+
+    warnings = []
+    metadata = dict(row) if row is not None else None
+    if metadata is not None:
+        description = metadata["description"]
+        cut = isinstance(description, str) and len(description) > max_description
+        if cut:
+            metadata["description"] = description[:max_description]
+        metadata["description_truncated"] = cut
+    if source == "playlist_cache":
+        warnings.append(f"{NOT_IN_CORPUS}; metadata is from the playlist cache (the videos "
+                        "table), whose columns differ from view_videos")
+    elif source is None:
+        warnings.append(f"{NOT_IN_CORPUS}, nor in the playlist cache: only its cached "
+                        "transcript is known")
+    if all_watches == 0:
+        warnings.append(table_views.WATCH_EVENTS_EMPTY)
+
+    if t is None:
+        transcript: dict[str, Any] = {"status": "NOT_FETCHED"}
+    else:
+        transcript = {
+            "status": t["fetch_status"], "language": t["language"],
+            "auto_generated": None if t["auto_generated"] is None else bool(t["auto_generated"]),
+            "fetched_at_local": t["fetched_at"],
+        }
+        if t["fetch_status"] == "SUCCESS":
+            segments, parse_error = _parse_segments(t["transcript_json"])
+            if parse_error:
+                transcript["parse_error"] = parse_error
+            else:
+                transcript["segment_count"] = len(segments)
+                transcript["duration_s"] = max(
+                    (s["start"] + s["duration"] for s in segments), default=None)
+                transcript["char_count"] = sum(len(s["text"]) for s in segments)
+            # 'pending' until a search_transcripts call indexes it (or re-indexes a re-fetch).
+            if state is None or state["fetched_at"] != t["fetched_at"]:
+                transcript["search_index"] = "pending"
+            else:
+                transcript["search_index"] = state["error"] or "indexed"
+    return {
+        "video_id": video_id,
+        "metadata_source": source,
+        "metadata": metadata,
+        "transcript": transcript,
+        "watch_count": watch_count,
+        "watches": watches[:max_watches],
+        "watches_truncated": len(watches) > max_watches,
+        "warnings": warnings,
+    }
+
+
+def _corpus_count(args: dict[str, Any], key: str, default: int,
+                  maximum: int) -> tuple[int, bool]:
+    """(the count clamped to maximum, whether it was clamped). SQLite reads LIMIT -N as no
+    limit, so a bad value must never reach a query."""
+    value = args.get(key)
+    if value is None:
+        value = default
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise CorpusQueryError(f"{key} must be an integer >= 1, got {value!r}")
+    return min(value, maximum), value > maximum
+
+
+def _required(args: dict[str, Any], key: str) -> Any:
+    if key not in args:
+        raise CorpusQueryError(f"{key} is required")
+    return args[key]
+
+
+def _corpus_video_id(args: dict[str, Any]) -> str:
+    video_id = _required(args, "video_id")
+    if not isinstance(video_id, str) or not is_valid_video_id(video_id):
+        raise CorpusQueryError(f"video_id must be an 11-character YouTube id, got {video_id!r}")
+    return video_id
+
+
+def _seconds(value: Any, name: str) -> float:
+    message = f"{name} must be a finite number of seconds >= 0, got {value!r}"
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise CorpusQueryError(message)
+    try:
+        seconds = float(value)   # an int past float range raises OverflowError
+    except OverflowError as e:
+        raise CorpusQueryError(message) from e
+    if not math.isfinite(seconds) or seconds < 0:
+        raise CorpusQueryError(message)
+    return seconds
+
+
+def _fit_response(items: list, key: str) -> tuple[list, bool]:
+    """The leading items whose JSON, as call_tool sends it (indent=2, nested under key), fits
+    CORPUS_MAX_RESPONSE_CHARS (at least one is kept), and whether any were left out."""
+    kept, used = [], 0
+    for item in items:
+        size = len(json.dumps({key: [item]}, indent=2, default=str))
+        if kept and used + size > CORPUS_MAX_RESPONSE_CHARS:
+            return kept, True
+        used += size
+        kept.append(item)
+    return kept, False
+
+
+# ----- Backfill queue (roadmap 4.7): batch_fetch_transcripts' order_by / filter / pin_channel --
+# Opt-in only: without them batch_fetch_transcripts keeps playlist order and never reads these.
+
+BACKFILL_ORDERS = ("playlist", "recent", "score")
+BACKFILL_FILTERS = ("skip_shorts", "skip_music")
+SHORT_MAX_SECONDS = 60   # Shorts may run to 3 min since Oct 2024; 60 s errs toward fetching
+HALF_LIFE_DAYS = 90      # recency halves every 90 days before the newest watch
+REWATCH_CAP = 4          # 5+ watches all score rewatch 1
+
+SHORTS_RULE = (
+    f"Short: cached duration <= {SHORT_MAX_SECONDS} s, or '#shorts' in the title (any case). "
+    "Durations are cached only by `yanger fetch-metadata` (YouTube API quota); a video with "
+    "no duration (or 0 s, which is what live streams report) and no tag is unknown and kept.")
+MUSIC_RULE = (
+    "music: the channel name ends with ' - Topic' (YouTube's auto-generated artist channels) "
+    "or 'VEVO' (any case). YouTube's categoryId is not cached, so every video's category is "
+    "unknown and music is judged by channel name only; a video with no channel is unknown "
+    "and kept.")
+SCORE_RULE = (
+    f"score = recency + rewatch + affinity, each 0..1: recency = 0.5 ** (days before the "
+    f"newest watch in the cache / {HALF_LIFE_DAYS}) (0 if never watched); rewatch = "
+    f"min(watch_count - 1, {REWATCH_CAP}) / {REWATCH_CAP}; affinity = log1p(watched videos "
+    "of its channel) / log1p(the most of any channel). Ties keep playlist order.")
+
+_ISO_DURATION = re.compile(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$")
+
+
+def parse_iso8601_duration(text: Any) -> Optional[int]:
+    """Seconds of an ISO 8601 video duration (PnDTnHnMnS), or None when missing, unparseable
+    or 0 (P0D is what the API reports for live streams, which must not count as a Short)."""
+    if not isinstance(text, str):
+        return None
+    m = _ISO_DURATION.match(text.strip())
+    if m is None:
+        return None
+    days, hours, minutes, seconds = (int(g or 0) for g in m.groups())
+    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds or None
+
+
+def _watch_time(text: str) -> datetime:
+    """A watched_at value as an aware datetime. The Takeout JSON reader stores a time that
+    had no offset as naive text; it is read as UTC, as the HTML reader's times are."""
+    dt = datetime.fromisoformat(text)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _is_music_channel(channel: str) -> bool:
+    return channel.endswith(" - Topic") or channel.casefold().endswith("vevo")
+
+
+def backfill_order(db_path: Path, video_ids: List[str], pending: set, order_by: str,
+                   filters: List[str], pin_channel: Optional[str],
+                   fallback: Optional[dict[str, tuple]] = None
+                   ) -> tuple[List[str], dict[str, Any]]:
+    """(video_ids reordered with filtered-out ones dropped, the queue report).
+
+    Reads view_videos once (never its transcript column). pending: the ids this call may
+    fetch (without a final transcript status, or all of them when skip_cached is false);
+    every count in the report is over those. fallback maps an id
+    that is not in view_videos (a never-watched video in a real playlist) to (title,
+    channel, duration) from its playlist item. Raises sqlite3.Error if the views can't be read.
+    """
+    with closing(_corpus_connect(db_path)) as conn:
+        rows = conn.execute("SELECT video_id, title, channel, channel_id, duration, "
+                            "last_watched, watch_count FROM view_videos").fetchall()
+        watches = conn.execute(
+            "SELECT COUNT(*) FROM watch_events WHERE is_ad = 0").fetchone()[0]
+    info = {r[0]: r[1:] for r in rows}
+    # Affinity counts a channel's distinct watched videos, not its watches: rewatches already
+    # score in the rewatch term.
+    channel_videos: dict[str, int] = {}
+    for _, _, channel, _, _, _, count in rows:
+        if channel and count:
+            channel_videos[channel] = channel_videos.get(channel, 0) + 1
+    max_affinity = max(channel_videos.values(), default=0)
+    newest = max((r[5] for r in rows if r[5]), default=None)
+    newest_dt = _watch_time(newest) if newest else None
+
+    pin = pin_channel.casefold() if pin_channel is not None else None
+    excluded = {"shorts": 0, "music": 0}
+    unknown = {k: 0 for f, k in (("skip_shorts", "duration"), ("skip_music", "channel"))
+               if f in filters}
+    pinned = missing = 0
+    queue = []
+    for index, vid in enumerate(video_ids):
+        if vid in info:
+            title, channel, channel_id, duration, last, count = info[vid]
+        else:
+            title, channel, duration = (fallback or {}).get(vid, (None, None, None))
+            channel_id, last, count = None, None, 0
+        is_pending = vid in pending
+        seconds = parse_iso8601_duration(duration)
+        is_short = "skip_shorts" in filters and (
+            (seconds is not None and seconds <= SHORT_MAX_SECONDS)
+            or "#shorts" in (title or "").casefold())
+        is_music = "skip_music" in filters and bool(channel) and _is_music_channel(channel)
+        if is_short or is_music:   # a short music video counts once, as a Short
+            excluded["shorts" if is_short else "music"] += is_pending
+            continue
+        if is_pending:
+            missing += vid not in info
+            if "duration" in unknown and seconds is None:
+                unknown["duration"] += 1
+            if "channel" in unknown and not channel:
+                unknown["channel"] += 1
+        is_pinned = pin is not None and (
+            (channel or "").casefold() == pin or channel_id == pin_channel)
+        pinned += is_pinned and is_pending
+
+        if order_by == "score":
+            recency = (0.5 ** ((newest_dt - _watch_time(last)).total_seconds()
+                               / 86400 / HALF_LIFE_DAYS) if last else 0.0)
+            rewatch = min(max(count - 1, 0), REWATCH_CAP) / REWATCH_CAP
+            affinity = (math.log1p(channel_videos.get(channel, 0)) / math.log1p(max_affinity)
+                        if channel and max_affinity else 0.0)
+            key: tuple = (-(recency + rewatch + affinity),)
+        elif order_by == "recent":
+            key = (0, -_watch_time(last).timestamp()) if last else (1, 0.0)
+        else:
+            key = ()
+        queue.append((not is_pinned, key, index, vid))
+    queue.sort()
+
+    warnings = []
+    if watches == 0 and order_by != "playlist":
+        warnings.append(f"{table_views.WATCH_EVENTS_EMPTY} With no watches, the {order_by} "
+                        "order falls back to playlist order.")
+    if pin is not None and pinned == 0:
+        warnings.append(f"pin_channel {pin_channel!r} matched no queued video (channel name "
+                        "ignoring case, or channel id exactly); nothing was pinned.")
+    if unknown.get("duration"):
+        warnings.append(f"{unknown['duration']} queued videos have no cached duration and no "
+                        "#shorts tag, so Shorts among them are not skipped; cache durations "
+                        "with `yanger fetch-metadata` (uses YouTube API quota).")
+    if unknown.get("channel"):
+        warnings.append(f"{unknown['channel']} queued videos have no channel name, so music "
+                        "among them is not skipped (music is judged by channel name only).")
+    if missing:
+        warnings.append(f"{missing} queued videos are not in watch history or imported "
+                        "playlists: they have no watch data (score 0, never 'recent'), and "
+                        "their title and channel come from the playlist's items, if known.")
+    detection = {}
+    if order_by == "score":
+        detection["score"] = SCORE_RULE
+    if "skip_shorts" in filters:
+        detection["shorts"] = SHORTS_RULE
+    if "skip_music" in filters:
+        detection["music"] = MUSIC_RULE
+    ordered = [vid for *_, vid in queue]
+    return ordered, {
+        "order_by": order_by,
+        "filter": list(filters),
+        "pin_channel": pin_channel,
+        "excluded": excluded,
+        "unknown": unknown,
+        "pinned": pinned,
+        "detection": detection,
+        "notes": "Counts are over the videos this call may fetch: those still without a final "
+                 "transcript status, or every video when skip_cached is false. Excluded "
+                 "videos are never fetched but still count in remaining_count.",
+        "warnings": warnings,
+    }
+
+
+def history_backfill_left(db_path: Path, filters: List[str]) -> int:
+    """How many 'History (Imported)' videos batch_fetch_transcripts with `filters` can still
+    fetch: no final transcript status, and not excluded by the filters. The stop condition
+    of scripts/daily-transcripts/run.sh, so it never waits on videos the batch skips.
+    Raises LookupError when there is no History playlist to back-fill."""
+    cache = PersistentCache(cache_dir=db_path.parent, auto_cleanup=False)
+    history = [p for p in cache.get_virtual_playlists() if p["title"] == "History (Imported)"]
+    if not history:
+        raise LookupError(f"no 'History (Imported)' playlist in {db_path}; "
+                          "import one with `yanger takeout`")
+    video_ids = list(dict.fromkeys(v["video_id"] for p in history
+                                   for v in cache.get_virtual_videos(p["id"])))
+    statuses = cache.get_transcript_statuses(video_ids)
+    pending = {v for v in video_ids if should_refetch(statuses.get(v))}
+    order, _ = backfill_order(db_path, [v for v in video_ids if v in pending], pending,
+                              "playlist", filters, None)
+    return len(order)
+
 
 # Transcript fetch+cache and its terminal-vs-transient policy now live in one place:
 # core.transcript_fetcher.fetch_and_cache_transcript (Tier 1 #1). Callers here just invoke it.
@@ -625,11 +1155,144 @@ class YangerMCPServer:
                     },
                 ),
                 Tool(
+                    name="query_table",
+                    description="Query flat tables of what the user watches, read from the "
+                                "local cache (no auth, no network): videos (one row per "
+                                "video), watches (one row per watch) or channels. Ad "
+                                "impressions are excluded. The same tables as `yanger table`. "
+                                f"At most {QUERY_TABLE_MAX_ROWS} rows; text cells over "
+                                f"{QUERY_TABLE_MAX_CELL_CHARS} characters are cut (use "
+                                "get_transcript for a full transcript). warnings says when "
+                                "watch history has not been imported.",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "table": {
+                                "type": "string",
+                                "enum": list(table_views.TABLES),
+                                "description": "Which table",
+                            },
+                            "columns": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Columns to return. Names starting with '+' "
+                                               "are added to the defaults (e.g. ['+duration', "
+                                               "'+transcript']); plain names replace them. "
+                                               "An unknown name's error lists the columns.",
+                            },
+                            "where": {
+                                "type": "string",
+                                "description": "SQL expression over the table's columns, "
+                                               "e.g. \"watch_count >= 2\". No subqueries.",
+                            },
+                            "sort": {
+                                "type": "string",
+                                "description": "'column [asc|desc]', comma-separated",
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": f"Maximum rows (at most {QUERY_TABLE_MAX_ROWS})",
+                                "default": QUERY_TABLE_DEFAULT_ROWS,
+                            },
+                        },
+                        "required": ["table"],
+                    },
+                ),
+                Tool(
+                    name="corpus_stats",
+                    description="Overview of the local corpus (videos watched or in an "
+                                "imported playlist), from the cache only (no auth, no "
+                                "network): videos by transcript status, coverage, the fetch "
+                                "queue (whole corpus, and History as the daily job counts "
+                                "it), failures by kind, search-index errors and pending, "
+                                "and watch-history totals. notes say what the counts cannot "
+                                "see (transient fetch failures are not cached).",
+                    inputSchema={"type": "object", "properties": {}},
+                ),
+                Tool(
+                    name="get_transcript_segment",
+                    description="The cached caption segments of one video that overlap "
+                                "[start, end) seconds, each with start, duration and text, "
+                                "plus a youtu.be link at the first one. Cache only: a "
+                                "transcript that is not cached gives error not_cached (use "
+                                f"get_transcript to fetch it). At most {SEGMENT_MAX} segments "
+                                "and a bounded response; truncated says when it was cut.",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "video_id": {"type": "string", "description": "YouTube video ID"},
+                            "start": {"type": "number", "minimum": 0,
+                                      "description": "Start, in seconds"},
+                            "end": {"type": "number",
+                                    "description": "End, in seconds (greater than start)"},
+                            "max_segments": {
+                                "type": "integer", "minimum": 1,
+                                "description": f"Maximum segments (at most {SEGMENT_MAX})",
+                                "default": SEGMENT_DEFAULT_MAX,
+                            },
+                        },
+                        "required": ["video_id", "start", "end"],
+                    },
+                ),
+                Tool(
+                    name="list_watch_events",
+                    description="The user's watches (one row per watch from the imported "
+                                "Google Takeout history), newest first, ad impressions "
+                                "excluded; from the cache only (no auth, no network). Rows "
+                                "carry watched_at (UTC), video_id, title, channel, "
+                                "channel_id, url and transcript_status. truncated says when "
+                                "the limit or the response size cut the list; warnings say "
+                                "when no watch history has been imported.",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "since": {
+                                "type": "string",
+                                "description": "Only watches at or after this ISO date or "
+                                               "datetime (e.g. 2025-01-31 or "
+                                               "2025-01-31T08:00:00+01:00; no offset = UTC)",
+                            },
+                            "channel": {
+                                "type": "string",
+                                "description": "Channel display name (exact, case "
+                                               "ignored) or channel id",
+                            },
+                            "limit": {
+                                "type": "integer", "minimum": 1,
+                                "description": f"Maximum rows (at most {CORPUS_MAX_ROWS})",
+                                "default": CORPUS_DEFAULT_ROWS,
+                            },
+                        },
+                    },
+                ),
+                Tool(
+                    name="get_video",
+                    description="One video in one call, from the cache only (no auth, no "
+                                "network): its metadata (the `yanger table videos` row; the "
+                                "description is cut at "
+                                f"{QUERY_TABLE_MAX_CELL_CHARS} characters), transcript "
+                                "status and size (fetched_at_local is local time, unlike the "
+                                f"UTC watch times), and its newest {GET_VIDEO_MAX_WATCHES} "
+                                "watch times with watch_count. Stored analyses are not "
+                                "included yet; they join when roadmap 4.6 adds the store.",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "video_id": {"type": "string", "description": "YouTube video ID"},
+                        },
+                        "required": ["video_id"],
+                    },
+                ),
+                Tool(
                     name="batch_fetch_transcripts",
                     description="Fetch transcripts for a playlist's videos in playlist order "
-                                "(imported History: newest watched first), resuming where earlier "
-                                "calls stopped. Does not use YouTube API quota. Results are cached; "
-                                "the result reports how many videos still lack a transcript.",
+                                "(imported History: newest watched first) unless order_by/filter/"
+                                "pin_channel opt in, resuming where earlier calls stopped. Does "
+                                "not use YouTube API quota. Results are cached; the result "
+                                "reports how many videos still lack a transcript and, when "
+                                "opted in, a 'queue' report: what was excluded, what could not "
+                                "be judged (unknown duration / channel) and the rules used.",
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -647,6 +1310,30 @@ class YangerMCPServer:
                                 "type": "boolean",
                                 "description": "Skip videos that already have cached transcripts",
                                 "default": True,
+                            },
+                            "order_by": {
+                                "type": "string",
+                                "enum": list(BACKFILL_ORDERS),
+                                "default": "playlist",
+                                "description": "playlist: as listed. recent: newest watch "
+                                               "first, never-watched last. score: recency + "
+                                               "rewatch count + channel affinity, from watch "
+                                               "history. Ties keep playlist order.",
+                            },
+                            "filter": {
+                                "type": "array",
+                                "items": {"type": "string", "enum": list(BACKFILL_FILTERS)},
+                                "default": [],
+                                "description": "skip_shorts: cached duration <= 60 s or "
+                                               "'#shorts' in the title. skip_music: channel "
+                                               "ends with ' - Topic' or 'VEVO'. Videos that "
+                                               "cannot be judged are kept and counted in "
+                                               "queue.unknown.",
+                            },
+                            "pin_channel": {
+                                "type": "string",
+                                "description": "Fetch this channel's videos first (name "
+                                               "ignoring case, or channel id exactly)",
                             },
                         },
                         "required": ["playlist_id"],
@@ -785,6 +1472,9 @@ class YangerMCPServer:
             "get_transcript", "search_transcripts", "batch_fetch_transcripts",
             "fabric_analyze", "list_fabric_patterns", "fabric_analyze_batch",
             "run_custom_command",  # runs shell on video ids; never calls the YouTube API
+            "query_table",  # reads the local cache only
+            # Corpus tools (roadmap 4.9): the local cache only
+            "corpus_stats", "get_transcript_segment", "list_watch_events", "get_video",
         ]
 
         if name not in no_auth_tools:
@@ -820,6 +1510,11 @@ class YangerMCPServer:
             "copy_videos": self._copy_videos,
             "search_transcripts": self._search_transcripts,
             "batch_fetch_transcripts": self._batch_fetch_transcripts,
+            "query_table": self._query_table,
+            "corpus_stats": self._corpus_stats,
+            "get_transcript_segment": self._get_transcript_segment,
+            "list_watch_events": self._list_watch_events,
+            "get_video": self._get_video,
 
             # Fabric Integration
             "fabric_analyze": self._fabric_analyze,
@@ -2412,20 +3107,214 @@ class YangerMCPServer:
             "indexed_now": found["indexed_now"],
         }
 
+    async def _query_table(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Rows of a roadmap-4.2 table view, from the cache only (never authenticates)."""
+        table = args["table"]
+        limit = args.get("limit")
+        if limit is None:
+            limit = QUERY_TABLE_DEFAULT_ROWS
+        # SQLite reads LIMIT -N as no limit, so a bad limit must never reach the query.
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            return {"error": "bad_query", "message": f"limit must be an integer >= 1, got {limit!r}"}
+        limit_clamped = limit > QUERY_TABLE_MAX_ROWS
+        limit = min(limit, QUERY_TABLE_MAX_ROWS)
+        columns = args.get("columns") or None
+        if columns is not None and (not isinstance(columns, list)
+                                    or not all(isinstance(c, str) for c in columns)):
+            return {"error": "bad_query", "message": "columns must be an array of strings"}
+
+        cache = await asyncio.to_thread(self._resource_cache)
+        try:
+            # One extra row tells whether the limit cut the result.
+            result = await asyncio.to_thread(
+                table_views.query_table, cache.db_path, table, columns,
+                args.get("where"), args.get("sort"), limit + 1, QUERY_TABLE_DEADLINE_S)
+        except table_views.TableQueryError as e:
+            return {"error": "bad_query", "message": str(e)}
+
+        truncated_reason = "limit" if len(result.rows) > limit else None
+        rows: list[dict[str, Any]] = []
+        truncated_cells = 0
+        used = 0
+        for raw in result.rows[:limit]:
+            row = {}
+            for col, value in zip(result.columns, raw):
+                if isinstance(value, str) and len(value) > QUERY_TABLE_MAX_CELL_CHARS:
+                    value = value[:QUERY_TABLE_MAX_CELL_CHARS]
+                    truncated_cells += 1
+                row[col] = value
+            # Measured as call_tool sends it: indent=2, nested at the depth of "rows".
+            size = len(json.dumps({"rows": [row]}, indent=2, default=str))
+            if rows and used + size > QUERY_TABLE_MAX_RESPONSE_CHARS:
+                truncated_reason = "response_chars"
+                break
+            used += size
+            rows.append(row)
+
+        response: dict[str, Any] = {
+            "table": table,
+            "columns": result.columns,
+            "rows": rows,
+            "count": len(rows),
+            "truncated": truncated_reason is not None,
+            "truncated_reason": truncated_reason,
+            "limit_clamped": limit_clamped,
+            "truncated_cells": truncated_cells,
+            "warnings": ([table_views.WATCH_EVENTS_EMPTY]
+                         if result.watch_event_count == 0 else []),
+        }
+        if truncated_cells:
+            response["note"] = (f"{truncated_cells} cells were cut to "
+                                f"{QUERY_TABLE_MAX_CELL_CHARS} characters; use get_transcript "
+                                "for a full transcript")
+        if truncated_reason == "response_chars":
+            response["note_rows"] = (f"rows past {QUERY_TABLE_MAX_RESPONSE_CHARS} characters "
+                                     "were left out; ask for fewer columns or a lower limit")
+        return response
+
+    # ----- Corpus tools (roadmap 4.9): cache only, never authenticate or fetch ---------------
+
+    async def _corpus_stats(self, args: dict[str, Any]) -> dict[str, Any]:
+        cache = await asyncio.to_thread(self._resource_cache)
+        return await asyncio.to_thread(corpus_stats, cache.db_path)
+
+    async def _get_transcript_segment(self, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            video_id = _corpus_video_id(args)
+            start = _seconds(_required(args, "start"), "start")
+            end = _seconds(_required(args, "end"), "end")
+            if end <= start:
+                raise CorpusQueryError(f"end ({end:g}) must be greater than start ({start:g})")
+            max_segments, clamped = _corpus_count(args, "max_segments", SEGMENT_DEFAULT_MAX,
+                                                  SEGMENT_MAX)
+        except CorpusQueryError as e:
+            return {"error": "bad_query", "message": str(e)}
+
+        cache = await asyncio.to_thread(self._resource_cache)
+        found = await asyncio.to_thread(read_transcript_segments, cache.db_path, video_id)
+        status = found["status"]
+        if status is None:
+            return {"error": "not_cached", "video_id": video_id,
+                    "message": "no cached transcript; get_transcript fetches it"}
+        if status in TERMINAL_TRANSCRIPT_STATUSES:
+            return {"error": "not_available", "video_id": video_id, "status": status,
+                    "message": "YouTube has no transcript for this video"}
+        if status != "SUCCESS":
+            return {"error": "fetch_failed", "video_id": video_id, "status": status,
+                    "message": f"an earlier fetch failed ({status}, a legacy cached row); "
+                               "get_transcript retries it"}
+        if found["parse_error"]:
+            return {"error": found["parse_error"], "video_id": video_id,
+                    "message": "the cached transcript JSON cannot be read as segments"}
+
+        segments = found["segments"]
+        if not segments:   # the search index calls this case 'no_segments' too
+            return {"error": "no_segments", "video_id": video_id,
+                    "message": "the cached transcript has no segments"}
+        # [start, end) overlap; a 0-duration segment matches when it starts inside.
+        matched = [s for s in segments if s["start"] < end
+                   and (s["start"] + s["duration"] > start or s["start"] >= start)]
+        kept = matched[:max_segments]
+        reason = "limit" if len(matched) > max_segments else None
+        kept, cut = _fit_response(kept, "segments")
+        if cut:
+            reason = "response_chars"
+        first = kept[0]["start"] if kept else start
+        return {
+            "video_id": video_id,
+            "start": start,
+            "end": end,
+            "language": found["language"],
+            "url": f"https://youtu.be/{video_id}?t={int(first)}",
+            "segments": kept,
+            "count": len(kept),
+            "matched": len(matched),
+            "truncated": reason is not None,
+            "truncated_reason": reason,
+            "max_segments_clamped": clamped,
+            "transcript_end": max((s["start"] + s["duration"] for s in segments), default=None),
+        }
+
+    async def _list_watch_events(self, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            limit, clamped = _corpus_count(args, "limit", CORPUS_DEFAULT_ROWS, CORPUS_MAX_ROWS)
+            since = args.get("since")
+            if since is not None:
+                since = normalise_since(since)
+            channel = args.get("channel")
+            if channel is not None and (not isinstance(channel, str) or not channel.strip()):
+                raise CorpusQueryError(f"channel must be a non-empty string, got {channel!r}")
+        except CorpusQueryError as e:
+            return {"error": "bad_query", "message": str(e)}
+
+        cache = await asyncio.to_thread(self._resource_cache)
+        # One extra row tells whether the limit cut the result.
+        rows, watch_count = await asyncio.to_thread(
+            list_watch_events, cache.db_path, since, channel, limit + 1)
+        reason = "limit" if len(rows) > limit else None
+        rows, cut = _fit_response(rows[:limit], "rows")
+        if cut:
+            reason = "response_chars"
+        return {
+            "since": since,
+            "channel": channel,
+            "rows": rows,
+            "count": len(rows),
+            "truncated": reason is not None,
+            "truncated_reason": reason,
+            "limit_clamped": clamped,
+            "watch_event_count": watch_count,
+            "warnings": [table_views.WATCH_EVENTS_EMPTY] if watch_count == 0 else [],
+        }
+
+    async def _get_video(self, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            video_id = _corpus_video_id(args)
+        except CorpusQueryError as e:
+            return {"error": "bad_query", "message": str(e)}
+        cache = await asyncio.to_thread(self._resource_cache)
+        record = await asyncio.to_thread(get_video_record, cache.db_path, video_id,
+                                         GET_VIDEO_MAX_WATCHES, QUERY_TABLE_MAX_CELL_CHARS)
+        if record is None:
+            return {"error": "not_found", "video_id": video_id,
+                    "message": "not in watch history, imported playlists, the playlist "
+                               "cache or the transcript cache"}
+        return record
+
     async def _batch_fetch_transcripts(self, args: dict[str, Any]) -> dict[str, Any]:
         """Fetch transcripts for all videos in a playlist."""
         playlist_id = args["playlist_id"]
         limit = args.get("limit", 50)
         skip_cached = args.get("skip_cached", True)
+        # Roadmap 4.7 queue arguments; validated before anything is fetched. JSON null, as
+        # some clients send for an unset optional argument, means the default.
+        order_by = "playlist" if args.get("order_by") is None else args["order_by"]
+        filters = [] if args.get("filter") is None else args["filter"]
+        pin_channel = args.get("pin_channel")
+        if order_by not in BACKFILL_ORDERS:
+            return {"error": "bad_query",
+                    "message": f"order_by must be one of {list(BACKFILL_ORDERS)}, "
+                               f"got {order_by!r}"}
+        if not isinstance(filters, list) or any(f not in BACKFILL_FILTERS for f in filters):
+            return {"error": "bad_query",
+                    "message": f"filter must be a list drawn from {list(BACKFILL_FILTERS)}, "
+                               f"got {filters!r}"}
+        if pin_channel is not None and (not isinstance(pin_channel, str)
+                                        or not pin_channel.strip()):
+            return {"error": "bad_query",
+                    "message": f"pin_channel must be a non-empty string, got {pin_channel!r}"}
 
         # Auth, list fetch, and a per-video network fetch + SQLite write loop are
         # all blocking; run the whole batch off the event loop.
         return await asyncio.to_thread(
-            self._batch_fetch_transcripts_blocking, playlist_id, limit, skip_cached
+            self._batch_fetch_transcripts_blocking, playlist_id, limit, skip_cached,
+            order_by=order_by, filters=filters, pin_channel=pin_channel,
         )
 
     def _batch_fetch_transcripts_blocking(self, playlist_id: str, limit: int,
-                                          skip_cached: bool) -> dict[str, Any]:
+                                          skip_cached: bool, order_by: str = "playlist",
+                                          filters: Optional[List[str]] = None,
+                                          pin_channel: Optional[str] = None) -> dict[str, Any]:
         """Synchronous batch transcript fetch (runs in a worker thread)."""
         # Initialize components if needed
         if not self.cache:
@@ -2436,6 +3325,7 @@ class YangerMCPServer:
 
         # Get videos (all of them: `limit` caps fetch attempts, not the list, so each
         # call advances past what earlier calls already fetched)
+        fallback = None
         if playlist_id.startswith("virtual_"):
             videos_data = self.cache.get_virtual_videos(playlist_id)
             video_ids = [v["video_id"] for v in videos_data]
@@ -2445,13 +3335,39 @@ class YangerMCPServer:
             if videos is None:
                 videos = self.api_client.get_playlist_items(playlist_id)
             video_ids = [v.id for v in videos]
+            # For queue videos missing from view_videos; drops the playlist cache's
+            # 'Untitled' / 'Unknown' placeholders, as view_videos does.
+            fallback = {v.id: (v.title if v.title != "Untitled" else None,
+                               v.channel_title if v.channel_title != "Unknown" else None,
+                               v.duration) for v in videos}
+
+        # Queue order (roadmap 4.7), only when the caller opts in: the default never reads
+        # the views. A read failure is reported, not papered over with playlist order.
+        queue = None
+        order = video_ids
+        filters = filters or []
+        if order_by != "playlist" or filters or pin_channel is not None:
+            # The videos this call may fetch: skip_cached=false refetches final ones too.
+            if skip_cached:
+                statuses = self.cache.get_transcript_statuses(video_ids)
+                pending = {v for v in video_ids if should_refetch(statuses.get(v))}
+            else:
+                pending = set(video_ids)
+            try:
+                order, queue = backfill_order(self.cache.db_path, video_ids, pending,
+                                              order_by, filters, pin_channel, fallback)
+            except sqlite3.Error as e:
+                return {"error": "queue_unavailable", "playlist_id": playlist_id,
+                        "message": f"could not read the cache's watch-history views to order "
+                                   f"the queue ({e}); nothing was fetched. Retry, or call "
+                                   f"without order_by/filter/pin_channel for playlist order."}
 
         # Fetch transcripts
         fetched = []
         skipped = []
         failed = []
 
-        for video_id in video_ids:
+        for video_id in order:
             if len(fetched) + len(failed) >= limit:
                 break
             # Check cache if skip_cached is enabled. Skip only FINAL rows; a legacy
@@ -2481,7 +3397,7 @@ class YangerMCPServer:
 
         statuses = self.cache.get_transcript_statuses(video_ids)
         remaining = sum(1 for v in video_ids if should_refetch(statuses.get(v)))
-        return {
+        result = {
             "playlist_id": playlist_id,
             "fetched_count": len(fetched),
             "skipped_count": len(skipped),
@@ -2494,6 +3410,15 @@ class YangerMCPServer:
                         f"{len(failed)} failed; {remaining} of {len(video_ids)} videos "
                         f"still without a final transcript status"),
         }
+        if queue is not None:
+            # After this call's fetches: what a later call with the same arguments can fetch.
+            queue["eligible_remaining"] = sum(1 for v in order if should_refetch(statuses.get(v)))
+            result["queue"] = queue
+            result["message"] += (
+                f" (queue by {order_by}: {queue['excluded']['shorts']} Shorts and "
+                f"{queue['excluded']['music']} music videos excluded, never fetched; "
+                f"{len(queue['warnings'])} warnings)")
+        return result
 
     # --- Fabric Integration ---
 

@@ -5,7 +5,8 @@
 #
 #  1. A model (claude -p, Sonnet) uses ONLY yanger's MCP tools to find the imported
 #     watch history, work out which videos already have transcripts, and fetch the
-#     next 15, newest watched first. This doubles as a test of a model using the MCP.
+#     next 15 by priority score (recency, rewatches, channel affinity; roadmap 4.7),
+#     Shorts and music skipped. This doubles as a test of a model using the MCP.
 #  2. This script checks the result itself (cache row counts), never trusting the
 #     model's report, and fails loudly (macOS notification + exit 1) on no progress.
 #  3. New transcripts are exported to data/transcripts/, data/manifest.jsonl (one line
@@ -38,28 +39,34 @@ cd "$REPO"
 final_count() {
     sqlite3 "$CACHE_DB" "SELECT count(*) FROM video_transcripts WHERE fetch_status IN ('SUCCESS','NOT_AVAILABLE')"
 }
+# The batch's filters (roadmap 4.7), used by both the prompt and remaining().
+FILTERS='["skip_shorts","skip_music"]'
+# History videos the batch can still fetch: no final transcript status and not excluded by
+# FILTERS (the batch's own rule), so Shorts and music never keep the backfill "unfinished".
+# No History playlist exits 1 (LookupError), which the ERR trap reports.
 remaining() {
-    sqlite3 "$CACHE_DB" "SELECT count(*) FROM virtual_videos v
-        JOIN virtual_playlists p ON p.id = v.playlist_id
-        LEFT JOIN video_transcripts t ON t.video_id = v.video_id
-             AND t.fetch_status IN ('SUCCESS','NOT_AVAILABLE')
-        WHERE p.title = 'History (Imported)' AND t.video_id IS NULL"
+    "$REPO/.venv/bin/python" -I -c '
+import json, sys
+from pathlib import Path
+from yanger.mcp_server import history_backfill_left
+print(history_backfill_left(Path(sys.argv[1]), json.loads(sys.argv[2])))' "$CACHE_DB" "$FILTERS"
 }
 
 left=$(remaining)
 if [ "$left" -eq 0 ]; then
-    echo "backfill complete: every History video has a final transcript status"
+    echo "backfill complete: every History video has a final transcript status or is a Short or music"
     exit 0
 fi
 before=$(final_count)
 
 PROMPT="You can use yanger's MCP tools, which manage a person's YouTube library. \
 Task: grow their local transcript collection from their watch history. Find the \
-imported watch-history playlist ('History (Imported)'). Work out which of its videos \
-already have a transcript, then fetch transcripts for the $BATCH most recently watched \
-videos that do not have one yet. Do not re-fetch videos that already have one. \
+imported watch-history playlist ('History (Imported)'). Call batch_fetch_transcripts \
+on it once, with limit $BATCH, order_by \"score\" and filter $FILTERS: \
+it skips videos that already have a transcript and fetches the highest-priority rest. \
 Finish with a short report: the video IDs you fetched, any failures with their \
-reasons, and how many videos in the history still lack a transcript."
+reasons, how many videos in the history still lack a transcript, and the result's \
+queue counts (excluded, unknown) and every queue warning."
 MCP_CONFIG="{\"mcpServers\":{\"yanger\":{\"command\":\"$REPO/.venv/bin/yanger\",\"args\":[\"mcp\"]}}}"
 ALLOWED="mcp__yanger__list_playlists,mcp__yanger__get_playlist,mcp__yanger__list_videos,\
 mcp__yanger__batch_fetch_transcripts,mcp__yanger__get_transcript"
@@ -79,7 +86,7 @@ sys.exit(1 if err else 0)'
 
 after=$(final_count)
 added=$((after - before))
-echo "verified: transcripts with a final status $before -> $after (+$added); $(remaining) History videos left"
+echo "verified: transcripts with a final status $before -> $after (+$added); $(remaining) History videos left to fetch"
 [ "$added" -gt 0 ] || fail "the agent run finished but no new transcripts were cached"
 
 "$REPO/.venv/bin/python" -I "$REPO/scripts/daily-transcripts/export_new.py" \

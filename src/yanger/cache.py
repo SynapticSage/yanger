@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 import logging
 
 from .models import Video, Playlist, PrivacyStatus
+from .table_views import drop_views, ensure_views
 
 
 logger = logging.getLogger(__name__)
@@ -267,6 +268,8 @@ class PersistentCache:
             
             # Create indices for performance
             conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_playlist ON videos(playlist_id)")
+            # The 4.2 table views look videos up by id once per row.
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_id ON videos(id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_playlists_cached ON playlists(cached_at)")
             
             # Virtual playlists tables
@@ -317,8 +320,12 @@ class PersistentCache:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_transcripts_video ON video_transcripts(video_id)")
 
             # Apply versioned migrations (PRAGMA user_version), replacing the former no-op
-            # schema_version bump.
+            # schema_version bump. The 4.2 table views are dropped first (SQLite refuses to
+            # drop or rebuild what a view reads) and recreated after.
+            if conn.execute("PRAGMA user_version").fetchone()[0] < self.SCHEMA_VERSION:
+                drop_views(conn)
             self._run_migrations(conn)
+            ensure_views(conn)
 
             conn.commit()
 
