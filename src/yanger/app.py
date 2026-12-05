@@ -557,6 +557,16 @@ class YouTubeRangerApp(App):
             if self.command_logger:
                 self.command_logger.log_error(str(e), "load_playlists")
     
+    def _adjust_item_count(self, playlist_id: str, delta: int) -> None:
+        """Move a real playlist's video count by delta: in memory, in the cache, on screen."""
+        playlist = next((p for p in self.playlists if p.id == playlist_id), None)
+        if playlist is None or playlist.is_virtual or playlist.is_special:
+            return  # not in the column (virtual/special counts are not YouTube's)
+        playlist.item_count = max(0, playlist.item_count + delta)
+        self._cache.set_playlists([playlist])
+        if self.miller_view and self.miller_view.playlist_column:
+            self.miller_view.playlist_column.refresh_counts()
+
     async def refresh_playlist_list(self) -> None:
         """Helper method to refresh the playlist list.
         
@@ -1890,9 +1900,16 @@ class YouTubeRangerApp(App):
                     self.post_message(MarksChanged(0))
                 
                 # Invalidate cache for affected playlists
+                # (invalidate_playlist drops the playlist's row too; _adjust_item_count
+                # writes it back.) A copy leaves the source unchanged, so it is kept.
+                moved_within = (operation_type == "cut"
+                                and source_playlist_id == self.current_playlist.id)
                 self._cache.invalidate_playlist(self.current_playlist.id)
-                if source_playlist_id and source_playlist_id != self.current_playlist.id:
+                self._adjust_item_count(self.current_playlist.id,
+                                        0 if moved_within else pasted_count)
+                if operation_type == "cut" and source_playlist_id and not moved_within:
                     self._cache.invalidate_playlist(source_playlist_id)
+                    self._adjust_item_count(source_playlist_id, -pasted_count)
                 
                 # Refresh current playlist
                 await self.load_playlist_videos(self.current_playlist)
@@ -2829,10 +2846,16 @@ class YouTubeRangerApp(App):
                     remaining_videos = [v for v in self.current_videos if v not in videos]
                     self.current_videos = remaining_videos
                     await self.miller_view.set_videos(remaining_videos)
-                    
+
                     # Clear marks if any
                     self.miller_view.video_column.clear_marks()
-                
+
+                # The whole playlist (not a filtered view) minus the deleted, so neither
+                # clearing a filter nor revisiting from the cache brings them back.
+                self.unfiltered_videos = [v for v in self.unfiltered_videos if v not in videos]
+                self._cache.set_videos(self.current_playlist.id, self.unfiltered_videos)
+                self._adjust_item_count(self.current_playlist.id, -len(videos))
+
                 video_word = "video" if len(videos) == 1 else "videos"
                 self.notify(f"Deleted {len(videos)} {video_word}", timeout=2)
                 

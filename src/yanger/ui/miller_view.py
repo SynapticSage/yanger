@@ -94,11 +94,20 @@ class PlaylistColumn(ScrollableContainer):
                 classes.append("search-match")
                 
             item = Static(
-                f"{playlist.title} ({playlist.item_count})",
+                self._label(playlist),
                 classes=" ".join(classes)
             )
             item.playlist = playlist  # Attach playlist data
             await self.mount(item)
+
+    @staticmethod
+    def _label(playlist: Playlist) -> str:
+        return f"{playlist.title} ({playlist.item_count})"
+
+    def refresh_counts(self) -> None:
+        """Redraw each label from its Playlist, e.g. after a delete or paste changed a count."""
+        for item in self.query(".playlist-item"):
+            item.update(self._label(item.playlist))
             
     def watch_selected_index(self, old_value: int, new_value: int) -> None:
         """React to selection changes."""
