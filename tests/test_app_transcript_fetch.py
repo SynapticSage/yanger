@@ -24,9 +24,12 @@ async def test_rate_limit_says_rate_limited(monkeypatch):
     app = SimpleNamespace(
         current_video=SimpleNamespace(id="vid", title="t"),
         notify=lambda msg, **kw: notes.append((msg, kw.get("severity"))),
-        _new_transcript_fetcher=lambda: None,
-        _cache=None,
+        _new_transcript_fetcher=lambda: SimpleNamespace(last_attempts=[
+            ("api", "IP_BLOCKED"), ("yt-dlp", "ERROR: caption download failed: HTTP Error 429")]),
+        _cache=SimpleNamespace(get_transcript=lambda video_id: None),  # nothing cached
     )
     await YouTubeRangerApp.fetch_transcript_for_current_video(app)
     msg, severity = notes[-1]
-    assert "rate-limiting" in msg and "proxy" in msg and severity == "error"
+    assert "refusing caption requests" in msg and "proxy" in msg and severity == "error"
+    # Each path's own answer, so a person can check the claim.
+    assert "api: IP_BLOCKED; yt-dlp: ERROR: caption download failed: HTTP Error 429" in msg

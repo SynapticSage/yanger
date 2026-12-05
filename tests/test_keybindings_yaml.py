@@ -98,7 +98,7 @@ def _spy_miller_keys(app, calls):
     (("g", "n"), "action_new_playlist", False, ()),
     (("g", "R"), "action_refresh_all", True, ()),
     (("g", "d"), "handle_delete_playlist", True, ()),
-    (("g", "t"), "fetch_transcript_for_current_video", True, ()),
+    (("g", "t"), "fetch_transcripts_for_selection", True, ()),
     (("g", "T"), "toggle_auto_fetch_transcript", True, ()),
     (("g", "e"), "export_transcript", True, ()),
     (("c", "w"), "action_rename", False, ()),
@@ -169,7 +169,7 @@ async def test_g_then_unknown_key_fires_nothing(app_pilot):
     app, pilot = app_pilot
     calls = []
     _spy(app, calls, "action_refresh_all", "handle_delete_playlist",
-         "fetch_transcript_for_current_video", "toggle_auto_fetch_transcript",
+         "fetch_transcripts_for_selection", "toggle_auto_fetch_transcript",
          "export_transcript")
     _spy(app, calls, "action_new_playlist", async_=False)
     _spy_miller_keys(app, calls)

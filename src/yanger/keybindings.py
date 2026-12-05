@@ -221,7 +221,7 @@ class KeybindingRegistry:
         self.register("bulk_edit", ["B"], "Bulk edit playlists and videos", KeyContext.GLOBAL, "Operations")
 
         # Transcript operations
-        self.register("fetch_transcript", ["g t"], "Fetch transcript for current video", KeyContext.VIDEO, "Transcript")
+        self.register("fetch_transcript", ["g t"], "Fetch transcript (marked videos, paced; else current)", KeyContext.VIDEO, "Transcript")
         self.register("toggle_auto_transcript", ["g T"], "Toggle auto-fetch transcript mode", KeyContext.GLOBAL, "Transcript")
         self.register("export_transcript", ["g e"], "Export transcript to files", KeyContext.VIDEO, "Transcript")
         
@@ -342,10 +342,12 @@ class KeybindingRegistry:
 
         self.register_command(
             "transcript",
-            "Run your transcript command on the current video (built-in fetch if none is set)",
-            ":transcript",
+            "Run your transcript command on the current video (built-in fetch if none is set; "
+            "it uses a cached transcript unless --refetch)",
+            ":transcript [--refetch]",
             [
                 ":transcript",
+                ":transcript --refetch",
                 ':set transcript_command "yeet {url} | fabric -sp summarize"',
             ]
         )

@@ -232,4 +232,9 @@ def paused(monkeypatch):
     test waits on the default 8-40 s pacing. A test asks for `paused` to read them."""
     record: List[float] = []
     monkeypatch.setattr("yanger.mcp_server._pause", record.append, raising=False)
+
+    async def _async_pause(seconds):   # the TUI's paced g t on marked videos
+        record.append(seconds)
+
+    monkeypatch.setattr("yanger.app._pace_sleep", _async_pause, raising=False)
     return record

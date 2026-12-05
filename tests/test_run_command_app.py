@@ -259,7 +259,7 @@ def _transcript_app(transcript_command="", override=None):
     app.fetched = []
     async def _fetch():
         app.fetched.append(app.current_video.id)
-    app.fetch_transcript_for_current_video = _fetch
+    app.fetch_transcripts_for_selection = _fetch   # g t: marked videos, else the current one
     app.suspend = contextlib.nullcontext
     app.refresh = lambda: None
     return app

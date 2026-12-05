@@ -6,6 +6,8 @@ Coordinates the overall application flow and UI components.
 
 import asyncio
 import inspect
+import math
+import random
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -43,6 +45,10 @@ from .core.transcript_command import (
     resolve_transcript_command,
     run_transcript_command,
 )
+from .core.transcript_fetcher import describe_attempts, fetch_gap
+# The pause between two fetches of a paced transcript batch (tests record it instead).
+_pace_sleep = asyncio.sleep
+
 from .core.custom_command import (
     load_command_registry, run_command, resolve_commands, build_stdin, shadowing_env_var,
     TRANSCRIPT_COMMAND_NAME,
@@ -98,7 +104,7 @@ _APP_KEY_ACTIONS = {
     "paste": ("execute_ranger_command", ("p",)),
     "delete_videos": ("handle_delete_videos", ()),
     "bulk_edit": ("execute_bulkedit", ()),
-    "fetch_transcript": ("fetch_transcript_for_current_video", ()),
+    "fetch_transcript": ("fetch_transcripts_for_selection", ()),
     "toggle_auto_transcript": ("toggle_auto_fetch_transcript", ()),
     "export_transcript": ("export_transcript", ()),
 }
@@ -205,6 +211,7 @@ class YouTubeRangerApp(App):
         # (precedence: :set > YANGER_TRANSCRIPT_COMMAND > YAML).
         self._transcript_command_override: Optional[str] = None
         self.unfiltered_videos: List[Video] = []  # Original videos before filtering
+        self._transcript_worker = None  # the paced marked-video transcript fetch (g t)
         self.playlists_loaded: bool = False  # Track if playlists have been loaded
         
         # Settings
@@ -1174,11 +1181,26 @@ class YouTubeRangerApp(App):
             # Silent failure for auto-fetch - log but don't notify
             logger.warning(f"Auto-fetch transcript failed for {video.id}: {e}")
 
-    async def fetch_transcript_for_current_video(self) -> None:
-        """Fetch transcript for the currently selected video."""
+    async def fetch_transcript_for_current_video(self, refetch: bool = False) -> None:
+        """Fetch transcript for the currently selected video: the cached one when there is
+        one, unless refetch (`:transcript --refetch`)."""
         if not self.current_video:
             self.notify("No video selected", severity="warning")
             return
+
+        if not refetch:
+            from .core.transcript_fetcher import should_refetch
+            cached = self._cache.get_transcript(self.current_video.id)
+            if cached and not should_refetch(cached.get("fetch_status")):
+                if cached["fetch_status"] == "SUCCESS":
+                    self.notify(f"Transcript already cached ({cached.get('language')}); "
+                                "`:transcript --refetch` fetches it again", timeout=5)
+                    if self.miller_view and self.miller_view.preview_pane:
+                        await self.miller_view.preview_pane.show_video(self.current_video)
+                else:
+                    self.notify("No transcript for this video (found before); "
+                                "`:transcript --refetch` asks YouTube again", severity="warning")
+                return
 
         # Show feedback that fetch is starting
         self.notify(f"Fetching transcript for: {self.current_video.title[:50]}...")
@@ -1205,9 +1227,9 @@ class YouTubeRangerApp(App):
             self.notify("No transcript available for this video", severity="warning")
         elif status == 'IP_BLOCKED':
             self.notify(
-                "YouTube is rate-limiting caption requests from this IP (both the API and "
-                "yt-dlp were refused). Nothing was cached; try again later, from another "
-                "network, or through a proxy: yanger proxy set ...",
+                "YouTube is refusing caption requests from this IP "
+                f"({describe_attempts(fetcher)}). Nothing was cached; try again later, from "
+                "another network, or through a proxy: yanger proxy set ...".replace("[", "\\["),
                 severity="error",
             )
             logger.error(f"Transcript fetch for {self.current_video.id}: IP_BLOCKED")
@@ -1220,6 +1242,91 @@ class YouTubeRangerApp(App):
 
             self.notify(error_msg, severity="error")
             logger.error(f"Transcript fetch failed for {self.current_video.id}: {status}")
+
+    async def fetch_transcripts_for_selection(self, refetch: bool = False) -> None:
+        """g t (and :transcript with no command set): the marked videos, paced, in the
+        background with a progress line; with nothing marked, the current video. Cached
+        transcripts are used, not fetched again, unless refetch (`:transcript --refetch`)."""
+        column = self.miller_view.video_column if self.miller_view else None
+        marked = column.get_marked_videos() if column else []
+        if not marked:
+            await self.fetch_transcript_for_current_video(refetch=refetch)
+            return
+        if self._transcript_worker is not None and self._transcript_worker.is_running:
+            self._notify_status("A transcript fetch is already running (Esc stops it)", error=True)
+            return
+        try:
+            gap = fetch_gap(self.settings.transcripts)
+        except ValueError as e:
+            self._notify_status(f"{e}; nothing was fetched", error=True)
+            return
+        self._transcript_worker = self.run_worker(
+            self._fetch_transcripts_paced(marked, gap, refetch), group="transcripts",
+            exit_on_error=False)
+
+    def _show_transcript_progress(self, done: int, total: int, gap, phase: str) -> None:
+        if not self.status_bar:
+            return
+        filled = round(20 * done / total)
+        bar = "█" * filled + "░" * (20 - filled)
+        self.status_bar.update_status(
+            f"Transcripts {bar} {done}/{total} · {phase} · paced {gap[0]}–{gap[1]} s apart "
+            f"to avoid an IP block · Esc stops".replace("[", "\\["), "")
+
+    async def _fetch_transcripts_paced(self, videos: List[Video], gap,
+                                       refetch: bool = False) -> None:
+        """Fetch each video's transcript, a random gap apart; stop at the first IP block."""
+        from .core.transcript_fetcher import fetch_and_cache_transcript, should_refetch
+        fetcher = self._new_transcript_fetcher()
+        total, done, requested = len(videos), 0, False
+        counts = {"fetched": 0, "no transcript": 0, "already cached": 0, "failed": 0}
+        blocked = None
+        try:
+            for video in videos:
+                cached = None if refetch else self._cache.get_transcript(video.id)
+                if cached and not should_refetch(cached.get("fetch_status")):
+                    counts["already cached"] += 1   # no request, so no gap
+                    done += 1
+                    continue
+                if requested:
+                    wait = random.uniform(*gap)
+                    while wait > 0:
+                        self._show_transcript_progress(done, total, gap,
+                                                       f"next in {math.ceil(wait)} s")
+                        step = min(1.0, wait)
+                        await _pace_sleep(step)
+                        wait -= step
+                self._show_transcript_progress(done, total, gap, f"fetching {video.title[:40]}")
+                requested = True
+                _data, status = await asyncio.to_thread(
+                    fetch_and_cache_transcript, fetcher, self._cache, video.id)
+                done += 1
+                if status == "SUCCESS":
+                    counts["fetched"] += 1
+                elif status == "NOT_AVAILABLE":
+                    counts["no transcript"] += 1
+                else:
+                    counts["failed"] += 1
+                    logger.error(f"Transcript fetch for {video.id}: {describe_attempts(fetcher)}")
+                if status == "IP_BLOCKED":
+                    blocked = describe_attempts(fetcher)
+                    break
+        except asyncio.CancelledError:
+            self._notify_status(f"Stopped the transcript fetch after {done} of {total}")
+            raise
+        finally:
+            if self.status_bar:
+                self.status_bar.update_hints()
+
+        summary = "Transcripts: " + ", ".join(f"{n} {k}" for k, n in counts.items() if n)
+        if blocked:
+            summary += (f". Stopped after {done} of {total}: YouTube is refusing caption "
+                        f"requests from this IP ({blocked}); the rest were not tried")
+        self.notify(summary.replace("[", "\\["), timeout=10,
+                    severity="error" if blocked or counts["failed"] else "information")
+        if (self.current_video and self.miller_view and self.miller_view.preview_pane
+                and any(v.id == self.current_video.id for v in videos)):
+            await self.miller_view.preview_pane.show_video(self.current_video)
 
     async def toggle_auto_fetch_transcript(self) -> None:
         """Toggle auto-fetch transcript mode."""
@@ -1320,6 +1427,13 @@ class YouTubeRangerApp(App):
                 event.stop()
             return  # Let the search input handle other keys
         
+        # Esc stops a paced transcript fetch running in the background (g t on marks).
+        if (event.key == "escape" and self._transcript_worker is not None
+                and self._transcript_worker.is_running):
+            self._transcript_worker.cancel()
+            event.stop()
+            return
+
         # Log the key press if logger is enabled
         if self.command_logger:
             # Determine current context
@@ -2258,8 +2372,15 @@ class YouTubeRangerApp(App):
             self.call_later(self.execute_bulkedit, dry_run=dry_run)
 
         elif cmd_name == "transcript":
-            # Run the user-configured transcript command, else the built-in fetch
-            self.call_later(self.run_transcript_for_current_video)
+            # Run the user-configured transcript command, else the built-in fetch (cached
+            # transcripts are used); --refetch forces the built-in fetch to ask YouTube again.
+            if args == ["--refetch"]:
+                self.call_later(self.fetch_transcripts_for_selection, True)
+            elif args:
+                self._notify_status(f"Unknown :transcript option {' '.join(args)!r}; "
+                                    "the one option is --refetch", error=True)
+            else:
+                self.call_later(self.run_transcript_for_current_video)
 
         elif cmd_name == "grep":
             # Full-text search of cached transcripts (roadmap 4.4)
@@ -2303,7 +2424,7 @@ class YouTubeRangerApp(App):
                 'No transcript command set, so using the built-in fetch (g t). '
                 'Run your own with :set transcript_command "yeet {url} | fabric -sp summarize"'
             )
-            await self.fetch_transcript_for_current_video()
+            await self.fetch_transcripts_for_selection()
             return
 
         cmd = build_command(template, self.current_video)

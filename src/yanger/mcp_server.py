@@ -81,6 +81,7 @@ from .core.transcript_fetcher import (
     TERMINAL_TRANSCRIPT_STATUSES,
     TranscriptFetcher,
     fetch_and_cache_transcript,
+    fetch_gap,
     should_refetch,
 )
 from .core.proxy import ProxySettings as CoreProxySettings
@@ -3374,13 +3375,11 @@ class YangerMCPServer:
         # the first IP block, since every further request would only extend the block.
         settings = self._settings or load_settings()
         self._settings = settings
-        gap = (settings.transcripts.fetch_gap_min_seconds,
-               settings.transcripts.fetch_gap_max_seconds)
-        if not 0 <= gap[0] <= gap[1]:
+        try:
+            gap = fetch_gap(settings.transcripts)
+        except ValueError as e:
             return {"error": "bad_config", "playlist_id": playlist_id,
-                    "message": f"transcripts.fetch_gap_min_seconds ({gap[0]}) and "
-                               f"fetch_gap_max_seconds ({gap[1]}) must satisfy "
-                               f"0 <= min <= max; nothing was fetched"}
+                    "message": f"{e}; nothing was fetched"}
         paused = 0.0
         stopped = None
 

@@ -78,6 +78,9 @@ class TranscriptFetcher:
         self.preferred_languages = preferred_languages or ['en']
         self.proxy_settings = proxy_settings
         self._api_instance = None
+        # What each path answered on the last fetch_transcript call, e.g.
+        # [("api", "IP_BLOCKED"), ("yt-dlp", "ERROR: caption download failed: ...")].
+        self.last_attempts: List[Tuple[str, str]] = []
         # yt-dlp is the fallback when youtube-transcript-api fails (see fetch_transcript).
         self.ytdlp_path = shutil.which("yt-dlp")
         if not self.ytdlp_path:
@@ -136,9 +139,11 @@ class TranscriptFetcher:
                 'SUCCESS', 'NOT_AVAILABLE', 'ERROR: ...', 'IP_BLOCKED'
         """
         result, status = self._fetch_via_api(video_id)
+        self.last_attempts = [("api", status)]
         if status == 'SUCCESS' or not self.ytdlp_path:
             return result, status
         fb_result, fb_status = fetch_via_ytdlp(video_id, self.ytdlp_path)
+        self.last_attempts.append(("yt-dlp", fb_status))
         if fb_status == 'SUCCESS' or fb_status in TERMINAL_TRANSCRIPT_STATUSES:
             logger.info(f"yt-dlp fallback for {video_id}: {fb_status} (API said {status})")
             return fb_result, fb_status
@@ -459,3 +464,20 @@ def should_refetch(cached_status: Optional[str]) -> bool:
     if not cached_status:
         return True
     return cached_status != 'SUCCESS' and cached_status not in TERMINAL_TRANSCRIPT_STATUSES
+
+
+def fetch_gap(transcript_settings) -> Tuple[int, int]:
+    """(min, max) seconds to wait between two fetches of one batch (the MCP batch and the
+    TUI's marked-video fetch), so requests do not arrive back-to-back. ValueError unless
+    0 <= min <= max."""
+    lo = transcript_settings.fetch_gap_min_seconds
+    hi = transcript_settings.fetch_gap_max_seconds
+    if not 0 <= lo <= hi:
+        raise ValueError(f"transcripts.fetch_gap_min_seconds ({lo}) and fetch_gap_max_seconds "
+                         f"({hi}) must satisfy 0 <= min <= max")
+    return lo, hi
+
+
+def describe_attempts(fetcher) -> str:
+    """What each path answered on the fetcher's last call: 'api: IP_BLOCKED; yt-dlp: ...'."""
+    return "; ".join(f"{name}: {status}" for name, status in fetcher.last_attempts)

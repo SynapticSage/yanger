@@ -99,7 +99,7 @@ yanger  # Will authenticate on first run
 | `o` | Open sort menu |
 | `r` | Open in browser |
 | `B` | Bulk edit in text editor |
-| `gt` | Fetch transcript |
+| `gt` | Fetch transcript (all marked videos, paced; else the current one) |
 | `gT` | Toggle auto-fetch transcripts |
 | `ge` | Export transcript |
 
@@ -271,7 +271,13 @@ marked videos, asks before a large selection, and fills in `{title}`. The MCP to
 Fetch and display video transcripts with automatic caching.
 
 **Fetch Transcripts**:
-- Press `gt` to fetch transcript for current video
+- Press `gt` to fetch the current video's transcript. A cached transcript is used, not
+  fetched again; `:transcript --refetch` asks YouTube again.
+- With videos marked, `gt` fetches all of them in the background, a random 8–40 s apart
+  (`transcripts.fetch_gap_min_seconds` / `fetch_gap_max_seconds`) so the requests do not
+  look like a burst. The status line shows a progress bar; `Esc` stops it. It stops by
+  itself at the first `IP_BLOCKED`, and the message names what each path got back (the
+  transcript API and yt-dlp), e.g. `api: IP_BLOCKED; yt-dlp: ... HTTP Error 429`.
 - Press `gT` to toggle auto-fetch mode
 
 > Note: `:transcript` (command mode) runs your configured external command on the
