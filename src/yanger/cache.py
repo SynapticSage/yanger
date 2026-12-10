@@ -149,6 +149,22 @@ def _migration_5_transcript_source(conn) -> None:
         conn.execute("ALTER TABLE video_transcripts ADD COLUMN source TEXT")
 
 
+def _migration_6_music_signals(conn) -> None:
+    """v6 (roadmap 4.15): YouTube's own music signals, for the backfill queue's skip_music.
+
+    virtual_videos.category_id is the API's snippet.categoryId, cached by fetch-metadata:
+    NULL = not fetched since 4.15, '' = fetched but YouTube gave none (or no longer returns
+    the video), '10' = Music. watch_events.is_music is Takeout's YouTube Music marker:
+    NULL = imported before 4.15, 0 = YouTube, 1 = YouTube Music. Existing rows are not
+    backfilled. Guarded add-if-absent, like migrations 1 and 5.
+    """
+    for table, column, decl in (("virtual_videos", "category_id", "TEXT"),
+                                ("watch_events", "is_music", "INTEGER")):
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+
 # Append new migrations here; never reorder or delete existing entries (user_version is a
 # durable index into this tuple).
 _MIGRATIONS = (
@@ -157,6 +173,7 @@ _MIGRATIONS = (
     _migration_3_watch_events,
     _migration_4_transcript_fts,
     _migration_5_transcript_source,
+    _migration_6_music_signals,
 )
 
 
@@ -926,8 +943,10 @@ class PersistentCache:
         """Store watch events (roadmap 4.1), one row per (video_id, watched_at).
 
         Each event needs video_id, watched_at (UTC ISO seconds, or None), title,
-        channel_title, channel_id and is_ad. A re-import is idempotent: an existing row
-        is kept, and only its NULL title / channel / channel id are filled.
+        channel_title, channel_id and is_ad. is_music (roadmap 4.15, Takeout's YouTube
+        Music marker) is optional on purpose: an event without it is stored as NULL, "not
+        recorded", as every import before 4.15 was. A re-import is idempotent: an existing
+        row is kept, and only its NULL title / channel / channel id / is_music are filled.
         Returns {'new', 'existing', 'duplicate_in_batch', 'no_watched_at'}: existing counts
         keys stored before this call, duplicate_in_batch repeats of a key within `events`
         (merged into one row), and an event without a watched_at time cannot be keyed, so it
@@ -939,18 +958,21 @@ class PersistentCache:
             if e['watched_at'] is None:
                 counts['no_watched_at'] += 1
                 continue
+            is_music = e.get('is_music')
             rows.append((e['video_id'], e['watched_at'], e['title'], e['channel_title'],
-                         e['channel_id'], int(e['is_ad'])))
+                         e['channel_id'], int(e['is_ad']),
+                         None if is_music is None else int(is_music)))
         with self._connect() as conn:
             before = conn.execute("SELECT COUNT(*) FROM watch_events").fetchone()[0]
             conn.executemany("""
                 INSERT INTO watch_events
-                    (video_id, watched_at, title, channel_title, channel_id, is_ad)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (video_id, watched_at, title, channel_title, channel_id, is_ad, is_music)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(video_id, watched_at) DO UPDATE SET
                     title = COALESCE(watch_events.title, excluded.title),
                     channel_title = COALESCE(watch_events.channel_title, excluded.channel_title),
-                    channel_id = COALESCE(watch_events.channel_id, excluded.channel_id)
+                    channel_id = COALESCE(watch_events.channel_id, excluded.channel_id),
+                    is_music = COALESCE(watch_events.is_music, excluded.is_music)
             """, rows)
             after = conn.execute("SELECT COUNT(*) FROM watch_events").fetchone()[0]
             conn.commit()
@@ -1091,6 +1113,7 @@ class PersistentCache:
                     description = ?,
                     thumbnail_url = ?,
                     duration = ?,
+                    category_id = ?,
                     metadata_fetched_at = CURRENT_TIMESTAMP
                 WHERE video_id = ?
             """, (
@@ -1099,12 +1122,29 @@ class PersistentCache:
                 metadata.get('description', ''),
                 metadata.get('thumbnail_url', ''),
                 metadata.get('duration', ''),
+                # '' = fetched, no category (migration 6), so the row is not re-selected.
+                metadata.get('category_id') or '',
                 video_id
             ))
             
             conn.commit()
             return result.rowcount > 0
-    
+
+    def mark_category_unavailable(self, video_ids: List[str]) -> int:
+        """Set category_id to '' (fetched, YouTube gave none) where it is still NULL, for
+        ids a successful videos.list did not return (deleted or private). Without it a video
+        fetched before migration 6 is re-selected by every fetch-metadata run. A video never
+        fetched is still re-selected (its metadata_fetched_at stays NULL), as before.
+        Returns the number of rows changed."""
+        if not video_ids:
+            return 0
+        with self._connect() as conn:
+            result = conn.execute(
+                f"UPDATE virtual_videos SET category_id = '' WHERE category_id IS NULL "
+                f"AND video_id IN ({','.join('?' * len(video_ids))})", list(video_ids))
+            conn.commit()
+            return result.rowcount
+
     def get_virtual_videos_without_metadata(self, playlist_id: Optional[str] = None, 
                                            limit: Optional[int] = None,
                                            since_date: Optional[datetime] = None) -> List[str]:
@@ -1122,10 +1162,14 @@ class PersistentCache:
             query = """
                 SELECT DISTINCT video_id 
                 FROM virtual_videos 
-                WHERE (title IS NULL OR title = '' OR metadata_fetched_at IS NULL)
+                WHERE (title IS NULL OR title = '' OR metadata_fetched_at IS NULL
+                       OR category_id IS NULL)
             """
             # metadata_fetched_at too: a JSON-history import arrives titled but without
             # description / thumbnail / duration (and maybe a locale-prefixed title).
+            # category_id too (roadmap 4.15): a row fetched before migration 6 has no
+            # category, and this is the only way it gains one. Cost: one re-fetch of each
+            # such video, 1 quota unit per 50 ids.
             params = []
             
             if playlist_id:

@@ -34,6 +34,14 @@ _HTML_BODY_RE = re.compile(r'<div class="content-cell[^"]*mdl-typography--body-1
 _HTML_ANCHOR_RE = re.compile(r'<a href="([^"]*)">(.*?)</a>', re.S)
 _HTML_CHANNEL_RE = re.compile(r'<a href="[^"]*/channel/([^"/?]+)">(.*?)</a>', re.S)
 _HTML_WATCH_HREF_RE = re.compile(r'href="[^"]*watch\?v=')
+# A record's header cell names the product: "YouTube" or "YouTube Music" (roadmap 4.15).
+_HTML_HEADER_RE = re.compile(r'<p class="mdl-typography--title">(.*?)<br>', re.S)
+YOUTUBE_MUSIC = "YouTube Music"
+
+
+def _is_youtube_music(header: Optional[str], url: str) -> bool:
+    """Takeout's YouTube Music marker: the record's header, or a music.youtube.com link."""
+    return header == YOUTUBE_MUSIC or "music.youtube.com" in url
 # Right boundary: a malformed 12-char id is skipped, not truncated to 11.
 _WATCH_ID_RE = re.compile(r'watch\?v=([a-zA-Z0-9_-]{11})(?![a-zA-Z0-9_-])')
 # Explicit zone table: dateutil resolves "EDT" only when the machine's own zone is US
@@ -104,6 +112,7 @@ class TakeoutVideo:
     playlist_name: Optional[str] = None
     channel_id: Optional[str] = None
     is_ad: bool = False  # watch history: an ad impression ("From Google Ads")
+    is_music: bool = False  # watch history: watched in YouTube Music (roadmap 4.15)
 
     def to_dict(self) -> Dict:
         """Convert to dictionary for JSON export."""
@@ -507,6 +516,8 @@ class TakeoutParser:
             if channel_match:
                 channel_id = channel_match.group(1)
                 channel = html.unescape(channel_match.group(2)).strip() or None
+            header_match = _HTML_HEADER_RE.search(cell)
+            header = html.unescape(header_match.group(1)).strip() if header_match else None
 
             watches.append(TakeoutVideo(
                 video_id=id_match.group(1),
@@ -516,6 +527,7 @@ class TakeoutParser:
                 playlist_name="History",
                 channel_id=channel_id,
                 is_ad='From Google Ads' in cell,
+                is_music=_is_youtube_music(header, url),
             ))
 
         # Layout-drift guard: a watch link outside every recognized record would otherwise
@@ -606,6 +618,8 @@ class TakeoutParser:
                 playlist_name="History",
                 channel_id=channel_id,
                 is_ad=is_ad,
+                # header is optional: Google's export has no schema.
+                is_music=_is_youtube_music(record.get('header'), url),
             ))
 
         self._record_history_skips(skipped)

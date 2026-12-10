@@ -524,7 +524,8 @@ BACKFILL_ORDERS = ("playlist", "recent", "score")
 # The pause between two fetches of one batch call (tests replace it to record, not sleep).
 _pause = time.sleep
 BACKFILL_FILTERS = ("skip_shorts", "skip_music")
-SHORT_MAX_SECONDS = 60   # Shorts may run to 3 min since Oct 2024; 60 s errs toward fetching
+SHORT_MAX_SECONDS = 180  # YouTube's Shorts limit since Oct 2024; ruled 2026-12-10
+MUSIC_CATEGORY = "10"    # the Data API's snippet.categoryId for Music
 HALF_LIFE_DAYS = 90      # recency halves every 90 days before the newest watch
 REWATCH_CAP = 4          # 5+ watches all score rewatch 1
 
@@ -533,10 +534,13 @@ SHORTS_RULE = (
     "Durations are cached only by `yanger fetch-metadata` (YouTube API quota); a video with "
     "no duration (or 0 s, which is what live streams report) and no tag is unknown and kept.")
 MUSIC_RULE = (
-    "music: the channel name ends with ' - Topic' (YouTube's auto-generated artist channels) "
-    "or 'VEVO' (any case). YouTube's categoryId is not cached, so every video's category is "
-    "unknown and music is judged by channel name only; a video with no channel is unknown "
-    "and kept.")
+    f"music: YouTube's categoryId is {MUSIC_CATEGORY} (Music), as cached by `yanger "
+    "fetch-metadata` (YouTube API quota). A video with a cached category is judged by it "
+    "alone. Without one, it is music when a non-ad Takeout watch of it carries the YouTube "
+    "Music marker (header 'YouTube Music' or a music.youtube.com link; stored by `yanger "
+    "takeout` since roadmap 4.15), or its channel name ends with ' - Topic' (YouTube's "
+    "auto-generated artist channels) or 'VEVO' (any case). A video with no category, no "
+    "marker and no channel is unknown and kept.")
 SCORE_RULE = (
     f"score = recency + rewatch + affinity, each 0..1: recency = 0.5 ** (days before the "
     f"newest watch in the cache / {HALF_LIFE_DAYS}) (0 if never watched); rewatch = "
@@ -586,6 +590,16 @@ def backfill_order(db_path: Path, video_ids: List[str], pending: set, order_by: 
                             "last_watched, watch_count FROM view_videos").fetchall()
         watches = conn.execute(
             "SELECT COUNT(*) FROM watch_events WHERE is_ad = 0").fetchone()[0]
+        # Roadmap 4.15 music signals. category: per video in virtual_videos, the best of
+        # its rows (MAX: a category over '' over NULL); an id absent here is in no imported
+        # playlist, so fetch-metadata cannot give it one.
+        categories: dict[str, Optional[str]] = {}
+        marked: set = set()
+        if "skip_music" in filters:
+            categories = dict(conn.execute(
+                "SELECT video_id, MAX(category_id) FROM virtual_videos GROUP BY video_id"))
+            marked = {r[0] for r in conn.execute(
+                "SELECT DISTINCT video_id FROM watch_events WHERE is_music = 1 AND is_ad = 0")}
     info = {r[0]: r[1:] for r in rows}
     # Affinity counts a channel's distinct watched videos, not its watches: rewatches already
     # score in the rewatch term.
@@ -599,8 +613,11 @@ def backfill_order(db_path: Path, video_ids: List[str], pending: set, order_by: 
 
     pin = pin_channel.casefold() if pin_channel is not None else None
     excluded = {"shorts": 0, "music": 0}
-    unknown = {k: 0 for f, k in (("skip_shorts", "duration"), ("skip_music", "channel"))
+    unknown = {k: 0 for f, k in (("skip_shorts", "duration"), ("skip_music", "channel"),
+                                 ("skip_music", "category"))
                if f in filters}
+    # Why a kept video has no category: the warning names a remedy only where one exists.
+    no_category = {"never_fetched": 0, "none_given": 0, "not_imported": 0}
     pinned = missing = 0
     queue = []
     for index, vid in enumerate(video_ids):
@@ -614,7 +631,12 @@ def backfill_order(db_path: Path, video_ids: List[str], pending: set, order_by: 
         is_short = "skip_shorts" in filters and (
             (seconds is not None and seconds <= SHORT_MAX_SECONDS)
             or "#shorts" in (title or "").casefold())
-        is_music = "skip_music" in filters and bool(channel) and _is_music_channel(channel)
+        category = categories.get(vid)   # None or '': no category cached
+        if category:   # YouTube's own category decides when it is cached
+            is_music = category == MUSIC_CATEGORY
+        else:
+            is_music = vid in marked or (bool(channel) and _is_music_channel(channel))
+        is_music = "skip_music" in filters and is_music
         if is_short or is_music:   # a short music video counts once, as a Short
             excluded["shorts" if is_short else "music"] += is_pending
             continue
@@ -622,8 +644,12 @@ def backfill_order(db_path: Path, video_ids: List[str], pending: set, order_by: 
             missing += vid not in info
             if "duration" in unknown and seconds is None:
                 unknown["duration"] += 1
-            if "channel" in unknown and not channel:
-                unknown["channel"] += 1
+            if "category" in unknown and not category:
+                unknown["category"] += 1
+                no_category["not_imported" if vid not in categories else
+                            "never_fetched" if category is None else "none_given"] += 1
+                if not channel:   # with a category, the channel is not needed
+                    unknown["channel"] += 1
         is_pinned = pin is not None and (
             (channel or "").casefold() == pin or channel_id == pin_channel)
         pinned += is_pinned and is_pending
@@ -653,9 +679,22 @@ def backfill_order(db_path: Path, video_ids: List[str], pending: set, order_by: 
         warnings.append(f"{unknown['duration']} queued videos have no cached duration and no "
                         "#shorts tag, so Shorts among them are not skipped; cache durations "
                         "with `yanger fetch-metadata` (uses YouTube API quota).")
+    if unknown.get("category"):
+        texts = {
+            "never_fetched": "{} were never fetched (cache categories with `yanger "
+                             "fetch-metadata`, uses YouTube API quota)",
+            "none_given": "{} were fetched but YouTube gave no category (deleted, private, "
+                          "or none set)",
+            "not_imported": "{} are not in watch history or an imported playlist, and yanger "
+                            "caches categories only for those"}
+        reasons = [texts[k].format(n) for k, n in no_category.items() if n]
+        warnings.append(f"{unknown['category']} queued videos have no cached YouTube "
+                        "category, so music among them was judged by channel name and "
+                        "Takeout's YouTube Music marker only: " + "; ".join(reasons) + ".")
     if unknown.get("channel"):
-        warnings.append(f"{unknown['channel']} queued videos have no channel name, so music "
-                        "among them is not skipped (music is judged by channel name only).")
+        warnings.append(f"{unknown['channel']} queued videos have no channel name and no "
+                        "cached category, so music among them is skipped only when Takeout "
+                        "marked a watch as YouTube Music.")
     if missing:
         warnings.append(f"{missing} queued videos are not in watch history or imported "
                         "playlists: they have no watch data (score 0, never 'recent'), and "
@@ -1333,11 +1372,14 @@ class YangerMCPServer:
                                 "type": "array",
                                 "items": {"type": "string", "enum": list(BACKFILL_FILTERS)},
                                 "default": [],
-                                "description": "skip_shorts: cached duration <= 60 s or "
-                                               "'#shorts' in the title. skip_music: channel "
-                                               "ends with ' - Topic' or 'VEVO'. Videos that "
-                                               "cannot be judged are kept and counted in "
-                                               "queue.unknown.",
+                                "description": "skip_shorts: cached duration <= "
+                                               f"{SHORT_MAX_SECONDS} s or "
+                                               "'#shorts' in the title. skip_music: cached "
+                                               f"YouTube category {MUSIC_CATEGORY}; without "
+                                               "one, a YouTube Music watch in Takeout or a "
+                                               "channel ending with ' - Topic' or 'VEVO'. "
+                                               "Videos that cannot be judged are kept and "
+                                               "counted in queue.unknown.",
                             },
                             "pin_channel": {
                                 "type": "string",

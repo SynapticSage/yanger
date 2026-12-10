@@ -604,6 +604,9 @@ class YouTubeAPIClient:
                         'description': item['snippet'].get('description', ''),
                         'published_at': item['snippet'].get('publishedAt', ''),
                         'duration': item['contentDetails'].get('duration', ''),
+                        # Roadmap 4.15: Music is "10". None is cached as '' and counted
+                        # as unknown by the backfill queue.
+                        'category_id': item['snippet'].get('categoryId'),
                         'thumbnail_url': item['snippet'].get('thumbnails', {}).get('default', {}).get('url', '')
                     }
                     all_videos.append(video_data)

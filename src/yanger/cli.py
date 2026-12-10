@@ -420,6 +420,7 @@ def takeout(ctx, paths, merge, verbose):
                             'channel_title': w.channel,
                             'channel_id': w.channel_id,
                             'is_ad': w.is_ad,
+                            'is_music': w.is_music,
                         }
                         for w in playlist.watches
                     ])
@@ -1176,7 +1177,9 @@ def fetch_metadata(playlist, batch_size, limit, since, days_ago, dry_run, verbos
         num_batches = (len(video_ids) + batch_size - 1) // batch_size
         quota_cost = num_batches  # 1 quota unit per batch
         
-        console.print(f"\nFound [bold]{len(video_ids)}[/bold] videos without metadata")
+        # A YouTube category too (roadmap 4.15): videos fetched before it are offered once.
+        console.print(f"\nFound [bold]{len(video_ids)}[/bold] videos without metadata "
+                      "or a YouTube category")
         if since_date:
             if since:
                 console.print(f"Filtering videos added after: [bold]{since}[/bold]")
@@ -1239,12 +1242,17 @@ def fetch_metadata(playlist, batch_size, limit, since, days_ago, dry_run, verbos
                     
                     # Track videos that weren't found
                     found_ids = {v['video_id'] for v in videos_data}
-                    for vid in batch:
-                        if vid not in found_ids:
-                            failed_ids.append(vid)
-                            if verbose:
-                                console.print(f"  ✗ {vid} - Video not found or private")
-                    
+                    missing = [vid for vid in batch if vid not in found_ids]
+                    for vid in missing:
+                        failed_ids.append(vid)
+                        if verbose:
+                            console.print(f"  ✗ {vid} - Video not found or private")
+                    # Their category is unavailable: stop re-selecting them for it. Only
+                    # when the batch returned something: get_videos_by_ids logs an API error
+                    # and returns no items, and that must not mark the batch as unavailable.
+                    if videos_data:
+                        cache.mark_category_unavailable(missing)
+
                 except Exception as e:
                     console.print(f"[red]Error fetching batch: {e}[/red]")
                     failed_ids.extend(batch)
