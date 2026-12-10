@@ -758,7 +758,9 @@ class PersistentCache:
             merge: If True, merge with existing videos. If False, replace all videos.
             newest_first: History (4.11): after a merge, re-sequence position by
                 added_at, newest first. Leave False for playlists whose stored order
-                is the person's own.
+                is the person's own. Merge only: ignored when merge=False or when the
+                playlist is created, where the rows keep the order of `videos` (the
+                Takeout History parser already yields it newest first).
 
         Returns:
             Playlist ID
