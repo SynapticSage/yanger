@@ -331,6 +331,8 @@ Channel: [[Some Channel]]
 ## Transcript
 
 [0:00](https://youtu.be/dQw4w9WgXcQ?t=0) Welcome back. Today we look at...
+
+## Notes
 ```
 
 - **title / channel**: the latest watch-history entry, else an imported playlist, else
@@ -356,14 +358,23 @@ Channel: [[Some Channel]]
 - **Re-running** updates notes in place: each note is found by its `yanger_video_id`, so a
   note you renamed in Obsidian is still updated, and a note whose content did not change
   is not rewritten. Only the folder's top level is read, and nothing is written outside it.
+- **## Notes**: everything below this heading at the end of the note is yours and is kept
+  on every re-export (line endings become LF). Everything above it is regenerated,
+  including the frontmatter, so properties you add there (tags, aliases) are dropped.
+  Notes from an older yanger gain the heading on the next run (counted as updated). A note
+  whose transcript part holds text yanger did not write is left alone and the command
+  exits 1: reported as `no_notes_heading` when it has no `## Notes` heading (say you
+  renamed it; put it back above your text), as `text_above_notes` when the text sits
+  above the heading (move it below). Notes are replaced atomically, so a failed write
+  leaves the old note whole.
 - The summary line counts new / updated / unchanged notes and lists every skipped or
   missing-field count (e.g. `bad_json 1`, `no_duration 3`; `changed` is a transcript
   deleted or re-fetched while the export ran, written on the next run). It exits 1 when a
-  note could not be written.
+  note could not be read or written.
 - `--no-real` / `--no-virtual` do not apply and are refused; `-v` turns on debug logging.
 
-> **Warning:** yanger regenerates these notes. Anything you type inside one is
-> overwritten on the next export; keep your own notes in separate files that link to them.
+> **Warning:** write your own text below `## Notes`. Anything you change above that
+> heading is overwritten on the next export.
 
 **Notes**:
 - Uses `youtube-transcript-api` library (no YouTube API quota)

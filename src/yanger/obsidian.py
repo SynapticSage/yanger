@@ -6,7 +6,13 @@ paragraphs that each start with a timestamp link to that moment of the video.
 
 yanger_video_id marks a note as yanger's. A re-run finds every note in the folder by that
 key, even one the user renamed, and rewrites it in place only when its content changed.
-Notes are regenerated whole: text the user types inside one is overwritten.
+Each note ends with a `## Notes` heading (roadmap 4.17): everything below it is the
+person's and its text is carried over (line endings normalized to LF); everything above it
+is regenerated. A note is rewritten only when nothing but blank lines and this video's
+generated transcript paragraphs follows its `## Transcript` heading (up to `## Notes`);
+otherwise it is left alone and counted: no_notes_heading when it has no `## Notes` (a
+note from before 4.17, or the heading renamed), text_above_notes when it has one. A note
+is replaced atomically (temp file, then os.replace), keeping its file mode.
 
 Reads the cache only (no network): titles, channels and watch times through
 transcript_manifest_rows() (roadmap 4.10's "most stable source first" rule, watch times
@@ -22,6 +28,8 @@ import contextlib
 import logging
 import os
 import re
+import stat
+import tempfile
 import unicodedata
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -49,7 +57,13 @@ _MARKDOWN_SPECIAL = re.compile(r'([\\#\[\]<%=$*_`~])')
 COUNT_KEYS = ('written_new', 'updated', 'unchanged', 'skipped_bad_json', 'skipped_no_json',
               'skipped_changed', 'no_segments', 'no_watched_at', 'no_title', 'no_channel',
               'no_duration', 'kept_from_note', 'refused', 'write_errors', 'unparsed_notes',
-              'duplicate_notes')
+              'duplicate_notes', 'no_notes_heading', 'text_above_notes')
+
+NOTES_HEADING = '## Notes'
+# The first such line starts the person's section. Generated text never holds one: _md()
+# escapes '#', and yaml quotes a title of '## Notes'.
+_NOTES_LINE = re.compile(r'^## Notes[ \t]*$', re.M)
+_TRANSCRIPT_LINE = re.compile(r'^## Transcript$', re.M)
 
 
 def paragraphs(segments: List[Tuple[float, str]]) -> List[Tuple[float, str]]:
@@ -109,8 +123,9 @@ def _md(text: str) -> str:
 
 def render_note(video_id: str, title: str, channel: Optional[str], watched_at: List[str],
                 duration: Optional[str], language: Optional[str], playlists: List[str],
-                paras: List[Tuple[float, str]]) -> str:
-    """The full text of one note."""
+                paras: List[Tuple[float, str]], own: str = '') -> str:
+    """The full text of one note: the generated part, then the `## Notes` heading and own
+    (the person's section)."""
     frontmatter = yaml.safe_dump({
         'yanger_video_id': video_id,
         'title': title,
@@ -129,7 +144,44 @@ def render_note(video_id: str, title: str, channel: Optional[str], watched_at: L
     for start, text in paras:
         lines += [f"[{_timestamp(start)}](https://youtu.be/{video_id}?t={int(start)}) "
                   f"{_md(text)}", '']
-    return '\n'.join(lines)
+    lines += [NOTES_HEADING, '']
+    return '\n'.join(lines) + own
+
+
+def own_section(text: str) -> Optional[str]:
+    """Everything after the first `## Notes` line, or None when the note has none."""
+    m = _NOTES_LINE.search(text)
+    return None if m is None else text[m.end() + 1:]
+
+
+def _only_transcript_follows(text: str, video_id: str) -> bool:
+    """True when text (a note, or its part above `## Notes`) ends with its `## Transcript`
+    heading followed only by blank lines and paragraphs in the shape render_note writes
+    for video_id, so rewriting it loses nothing the person typed."""
+    m = _TRANSCRIPT_LINE.search(text)
+    paragraph = re.compile(rf'\[\d+(?::\d\d)+\]\(https://youtu\.be/{re.escape(video_id)}'
+                           rf'\?t=\d+\) ')
+    return m is not None and all(
+        not line.strip() or paragraph.match(line) for line in text[m.end():].split('\n'))
+
+
+def _write_atomic(path: Path, content: str, mode: int) -> None:
+    """Write content to a temp file beside path, then os.replace it over path, so a
+    failed or interrupted write leaves the old note whole. The note gets mode."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.', suffix='.yanger-tmp')
+    try:
+        with open(fd, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError as e:
+            logger.error(f"Obsidian export: cannot remove temp file {tmp}: {e}")
+        raise
 
 
 def _read_frontmatter(path: Path) -> Tuple[bool, Optional[dict]]:
@@ -252,7 +304,10 @@ def export_obsidian(cache, folder: Path) -> Dict[str, int]:
     Returns counts: written_new / updated / unchanged notes; skipped_bad_json,
     skipped_no_json, no_segments (no note written); no_watched_at, no_title, no_channel,
     no_duration (note written without that field); refused (a path outside folder, or
-    both candidate names taken), write_errors (OSError writing a note); unparsed_notes and
+    both candidate names taken), write_errors (OSError reading or writing a note);
+    no_notes_heading / text_above_notes (a note without / with `## Notes` holding text
+    yanger did not generate where it regenerates, left alone so that text is not lost);
+    unparsed_notes and
     duplicate_notes found in the folder; transcripts (rows considered) and
     watch_events_total. Raises OSError when folder cannot be created or listed.
     """
@@ -263,6 +318,9 @@ def export_obsidian(cache, folder: Path) -> Dict[str, int]:
     (transcripts, durations, playlists, known_playlists,
      counts['watch_events_total']) = _cache_extras(cache)
     owned, frontmatter, taken = _scan(folder, counts)
+    umask = os.umask(0)
+    os.umask(umask)
+    new_mode = 0o666 & ~umask
 
     for row in rows:   # ordered by video_id, so the lower id gets the plain name
         video_id = row['video_id']
@@ -296,8 +354,6 @@ def export_obsidian(cache, folder: Path) -> Dict[str, int]:
             counts['kept_from_note'] += kept
         if duration is None:
             counts['no_duration'] += 1
-        content = render_note(video_id, title, row['channel'], row['watched_at'], duration,
-                              row['language'], video_playlists, paras)
 
         path = owned.get(video_id)
         is_new = path is None
@@ -318,14 +374,47 @@ def export_obsidian(cache, folder: Path) -> Dict[str, int]:
             logger.error(f"Obsidian export: refusing to write {path} outside {folder}")
             continue
 
+        own = ''
+        if not is_new:
+            try:
+                old = path.read_text(encoding='utf-8')
+            except (OSError, UnicodeDecodeError) as e:
+                counts['write_errors'] += 1
+                logger.error(f"Obsidian export: cannot read {path}; not rewritten so its "
+                             f"Notes section is kept: {e}")
+                continue
+            heading = _NOTES_LINE.search(old)
+            generated = old if heading is None else old[:heading.start()]
+            if not _only_transcript_follows(generated, video_id):
+                if heading is None:
+                    counts['no_notes_heading'] += 1
+                    logger.error(f"Obsidian export: {path} has no '{NOTES_HEADING}' "
+                                 f"heading and holds text yanger did not generate; not "
+                                 f"rewritten. Put '{NOTES_HEADING}' above your text to "
+                                 f"keep it.")
+                else:
+                    counts['text_above_notes'] += 1
+                    logger.error(f"Obsidian export: {path} has text above "
+                                 f"'{NOTES_HEADING}' that yanger did not generate (or no "
+                                 f"'## Transcript' heading); not rewritten. Move your text "
+                                 f"below '{NOTES_HEADING}' to keep it.")
+                continue
+            own = own_section(old) or ''   # a note from before 4.17 gains the heading
+        content = render_note(video_id, title, row['channel'], row['watched_at'], duration,
+                              row['language'], video_playlists, paras, own)
+
         if is_new and not folder.is_dir():
             folder.mkdir(parents=True)   # OSError propagates: no note could be written
         try:
-            if not is_new and path.read_text(encoding='utf-8') == content:
+            if not is_new and old == content:
                 counts['unchanged'] += 1
                 continue
-            with open(path, 'w', encoding='utf-8', newline='\n') as f:
-                f.write(content)
+            mode = new_mode
+            if not is_new:
+                if not os.access(path, os.W_OK):   # os.replace ignores read-only
+                    raise PermissionError(f"note is read-only: {path}")
+                mode = stat.S_IMODE(path.stat().st_mode)
+            _write_atomic(path, content, mode)
         except OSError as e:
             counts['write_errors'] += 1
             logger.error(f"Obsidian export: cannot write {path}: {e}")

@@ -980,13 +980,15 @@ def _export_obsidian(output: Optional[str]) -> None:
     problems = [f"{key.removeprefix('skipped_')} {counts[key]}" for key in (
         'skipped_bad_json', 'skipped_no_json', 'skipped_changed', 'no_segments',
         'no_watched_at', 'no_title', 'no_channel', 'no_duration', 'kept_from_note', 'refused',
-        'write_errors', 'unparsed_notes', 'duplicate_notes') if counts[key]]
+        'write_errors', 'unparsed_notes', 'duplicate_notes', 'no_notes_heading',
+        'text_above_notes') if counts[key]]
     if problems:
         console.print(f"[yellow]Reported: {', '.join(problems)}[/yellow]", soft_wrap=True)
     if counts['no_watched_at'] and counts['watch_events_total'] == 0:
         console.print("[yellow]watch_events is empty: notes have no watched_at; run "
                       "`yanger takeout` to import watch history[/yellow]", soft_wrap=True)
-    if counts['refused'] or counts['write_errors']:
+    if (counts['refused'] or counts['write_errors'] or counts['no_notes_heading']
+            or counts['text_above_notes']):
         sys.exit(1)
 
 
