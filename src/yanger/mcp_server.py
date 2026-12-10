@@ -1675,9 +1675,11 @@ class YangerMCPServer:
                              "(mcp.allow_custom_commands is off)")
         registry = await asyncio.to_thread(load_command_registry, self._settings)
         # Templates are left out: the opt-in is consent to RUN commands, and templates (notably
-        # YANGER_CMD_* from the launch environment) may hold secrets.
+        # YANGER_CMD_* from the launch environment) may hold secrets. TUI-only commands are left
+        # out, as in the run_custom_command enum (H.13).
         data = {"commands": [{"name": spec.name, "mode": spec.mode, "confirm": spec.confirm}
-                             for spec in sorted(registry.values(), key=lambda c: c.name)]}
+                             for spec in sorted(registry.values(), key=lambda c: c.name)
+                             if not is_tui_only(spec)]}
         return json.dumps(data, indent=2), "application/json"
 
     def _read_playlists(self, cache: PersistentCache) -> dict[str, Any]:
@@ -2042,7 +2044,7 @@ class YangerMCPServer:
         spec = registry.get(name)
         if spec is None:
             return {"error": "unknown_command", "message": f"No custom command named '{name}'.",
-                    "available": sorted(registry)}
+                    "available": sorted(n for n, s in registry.items() if not is_tui_only(s))}
         if is_tui_only(spec):
             return {"error": "tui_only", "command": name, "message": (
                 f"Custom command '{name}' uses {{title}} or stdin, which is TUI-only; "

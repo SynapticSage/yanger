@@ -140,3 +140,32 @@ async def test_handler_direct_call_returns_tui_only_with_runnable_tool_listed(tm
     payload = await server._run_custom_command({"command": "s", "video_ids": [VID]})
     assert payload["error"] == "tui_only"
     assert not (tmp_path / "RAN").exists()
+
+
+async def _read_commands_resource(server):
+    handler = server.server.request_handlers[t.ReadResourceRequest]
+    res = await handler(t.ReadResourceRequest(
+        method="resources/read", params=t.ReadResourceRequestParams(uri="yanger://commands")))
+    return json.loads(res.root.contents[0].text)
+
+
+async def test_commands_resource_leaves_tui_only_out_like_the_enum():
+    """yanger://commands and the run_custom_command enum name the same commands, so an LLM that
+    picks from the resource never picks one the tool cannot run."""
+    server = _server_with({"g": "echo {id}", **TUI_ONLY})
+    out = await _read_commands_resource(server)
+    assert [c["name"] for c in out["commands"]] == ["g"]
+    rc = next(x for x in await _list_tools(server) if x.name == "run_custom_command")
+    assert rc.inputSchema["properties"]["command"]["enum"] == ["g"]
+
+
+async def test_commands_resource_empty_when_only_tui_only():
+    out = await _read_commands_resource(_server_with(TUI_ONLY))
+    assert out["commands"] == []
+
+
+async def test_unknown_command_available_list_leaves_tui_only_out():
+    payload = await _server_with({"g": "echo {id}", **TUI_ONLY})._run_custom_command(
+        {"command": "nope", "video_ids": [VID]})
+    assert payload["error"] == "unknown_command"
+    assert payload["available"] == ["g"]
