@@ -13,12 +13,15 @@ run nothing; the tests below pin each.
 """
 
 import json
+import os
 
 import mcp.types as t
 import pytest
 
+from yanger.cache import PersistentCache
 from yanger.config.settings import MCPSettings, Settings
 from yanger.core.custom_command import (
+    ENV_PREFIX,
     MODE_BATCH,
     MODE_PER_VIDEO,
     STDIN_IDS,
@@ -37,10 +40,20 @@ TUI_ONLY = {
 }
 
 
-def _server_with(commands) -> YangerMCPServer:
-    s = YangerMCPServer()
-    s._settings = Settings(mcp=MCPSettings(allow_custom_commands=True), commands=commands)
-    return s
+@pytest.fixture
+def server_with(tmp_path, monkeypatch):
+    """Factory: a server whose registry is exactly ``commands``. Clears ``YANGER_CMD_*`` so a
+    developer's environment cannot add entries, and gives the server a cache in tmp_path so a
+    resource read never opens the real ~/.cache/yanger."""
+    for key in [k for k in os.environ if k.startswith(ENV_PREFIX)]:
+        monkeypatch.delenv(key)
+
+    def make(commands) -> YangerMCPServer:
+        s = YangerMCPServer()
+        s._settings = Settings(mcp=MCPSettings(allow_custom_commands=True), commands=commands)
+        s.cache = PersistentCache(cache_dir=tmp_path / "cache")
+        return s
+    return make
 
 
 async def _list_tools(server):
@@ -67,8 +80,8 @@ def test_is_tui_only_predicate():
     assert is_tui_only(spec("cat", mode=MODE_BATCH, stdin="bogus"))
 
 
-async def test_enum_excludes_title_and_stdin_commands():
-    server = _server_with({
+async def test_enum_excludes_title_and_stdin_commands(server_with):
+    server = server_with({
         "g": "echo {id}",
         "t": "echo {title}",
         "s": {"run": "cat", "mode": "batch", "stdin": True},
@@ -78,17 +91,18 @@ async def test_enum_excludes_title_and_stdin_commands():
     assert rc.inputSchema["properties"]["command"]["enum"] == ["g"]
 
 
-async def test_tool_hidden_when_only_tui_only_commands():
-    server = _server_with(TUI_ONLY)
+async def test_tool_hidden_when_only_tui_only_commands(server_with):
+    server = server_with(TUI_ONLY)
     assert "run_custom_command" not in [x.name for x in await _list_tools(server)]
 
 
 @pytest.mark.parametrize("name", ["t", "s"])
-async def test_tui_only_command_by_name_returns_structured_error(tmp_path, monkeypatch, name):
+async def test_tui_only_command_by_name_returns_structured_error(
+        server_with, tmp_path, monkeypatch, name):
     """Tool hidden (registry holds only TUI-only commands), so the SDK has no schema to validate
     against and the request reaches yanger's handler, which refuses with ``tui_only``."""
     monkeypatch.chdir(tmp_path)
-    res = await _call(_server_with(TUI_ONLY), {"command": name, "video_ids": [VID]})
+    res = await _call(server_with(TUI_ONLY), {"command": name, "video_ids": [VID]})
     payload = json.loads(res.content[0].text)
     assert payload["error"] == "tui_only"
     assert payload["command"] == name
@@ -96,18 +110,20 @@ async def test_tui_only_command_by_name_returns_structured_error(tmp_path, monke
     assert not (tmp_path / "RAN").exists()
 
 
-async def test_tui_only_refused_before_video_id_validation(tmp_path, monkeypatch):
+async def test_tui_only_refused_before_video_id_validation(
+        server_with, tmp_path, monkeypatch):
     """The refusal is a property of the command, so it wins over a bad id."""
     monkeypatch.chdir(tmp_path)
-    res = await _call(_server_with(TUI_ONLY), {"command": "t", "video_ids": ["bad id; rm"]})
+    res = await _call(server_with(TUI_ONLY), {"command": "t", "video_ids": ["bad id; rm"]})
     assert json.loads(res.content[0].text)["error"] == "tui_only"
     assert not (tmp_path / "RAN").exists()
 
 
-async def test_tui_only_with_confirm_and_elicitation_never_prompts(tmp_path, monkeypatch):
+async def test_tui_only_with_confirm_and_elicitation_never_prompts(
+        server_with, tmp_path, monkeypatch):
     """The user is never asked to approve something that cannot run."""
     monkeypatch.chdir(tmp_path)
-    server = _server_with({"tc": {"run": "touch RAN; echo {title}", "confirm": True}})
+    server = server_with({"tc": {"run": "touch RAN; echo {title}", "confirm": True}})
     asked = []
     monkeypatch.setattr(server, "_elicitation_context", lambda: object())
 
@@ -121,22 +137,24 @@ async def test_tui_only_with_confirm_and_elicitation_never_prompts(tmp_path, mon
     assert not (tmp_path / "RAN").exists()
 
 
-async def test_tui_only_name_with_runnable_tool_listed_is_rejected_by_enum(tmp_path, monkeypatch):
+async def test_tui_only_name_with_runnable_tool_listed_is_rejected_by_enum(
+        server_with, tmp_path, monkeypatch):
     """With a runnable command registered the tool is listed, and the SDK's enum validation
     rejects a TUI-only name before yanger's handler runs. Nothing runs either way."""
     monkeypatch.chdir(tmp_path)
-    server = _server_with({"g": "touch RAN; echo {id}", **TUI_ONLY})
+    server = server_with({"g": "touch RAN; echo {id}", **TUI_ONLY})
     res = await _call(server, {"command": "t", "video_ids": [VID]})
     assert res.isError
     assert "Input validation error" in res.content[0].text
     assert not (tmp_path / "RAN").exists()
 
 
-async def test_handler_direct_call_returns_tui_only_with_runnable_tool_listed(tmp_path, monkeypatch):
+async def test_handler_direct_call_returns_tui_only_with_runnable_tool_listed(
+        server_with, tmp_path, monkeypatch):
     """A client past the SDK's validation (or one whose tool cache predates this change and
     skips it) still reaches the handler's own refusal: defense in depth."""
     monkeypatch.chdir(tmp_path)
-    server = _server_with({"g": "echo {id}", **TUI_ONLY})
+    server = server_with({"g": "echo {id}", **TUI_ONLY})
     payload = await server._run_custom_command({"command": "s", "video_ids": [VID]})
     assert payload["error"] == "tui_only"
     assert not (tmp_path / "RAN").exists()
@@ -149,23 +167,34 @@ async def _read_commands_resource(server):
     return json.loads(res.root.contents[0].text)
 
 
-async def test_commands_resource_leaves_tui_only_out_like_the_enum():
+async def test_commands_resource_leaves_tui_only_out_like_the_enum(server_with):
     """yanger://commands and the run_custom_command enum name the same commands, so an LLM that
     picks from the resource never picks one the tool cannot run."""
-    server = _server_with({"g": "echo {id}", **TUI_ONLY})
+    server = server_with({"g": "echo {id}", **TUI_ONLY})
     out = await _read_commands_resource(server)
     assert [c["name"] for c in out["commands"]] == ["g"]
     rc = next(x for x in await _list_tools(server) if x.name == "run_custom_command")
     assert rc.inputSchema["properties"]["command"]["enum"] == ["g"]
 
 
-async def test_commands_resource_empty_when_only_tui_only():
-    out = await _read_commands_resource(_server_with(TUI_ONLY))
+async def test_commands_resource_empty_when_only_tui_only(server_with):
+    out = await _read_commands_resource(server_with(TUI_ONLY))
     assert out["commands"] == []
 
 
-async def test_unknown_command_available_list_leaves_tui_only_out():
-    payload = await _server_with({"g": "echo {id}", **TUI_ONLY})._run_custom_command(
+async def test_unknown_command_available_list_leaves_tui_only_out(server_with):
+    payload = await server_with({"g": "echo {id}", **TUI_ONLY})._run_custom_command(
         {"command": "nope", "video_ids": [VID]})
     assert payload["error"] == "unknown_command"
     assert payload["available"] == ["g"]
+
+
+async def test_commands_resource_read_leaves_home_untouched(
+        server_with, tmp_path, monkeypatch):
+    """Reading yanger://commands here must use the test's own cache, never ~/.cache/yanger."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("YANGER_CACHE_DIR", raising=False)
+    await _read_commands_resource(server_with({"g": "echo {id}"}))
+    assert list(home.iterdir()) == []
