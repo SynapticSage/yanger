@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import random
 import re
 import sqlite3
@@ -212,8 +213,13 @@ def _pattern_prompt_path(pattern: str) -> tuple[Path, str]:
     Call only with a name that passed the [A-Za-z0-9_-]+ check (no path traversal)."""
     user = _fabric_patterns_dir() / pattern / "system.md"
     bundled = _bundled_patterns_dir() / pattern / "system.md"
+    # os.lstat, not Path.exists/is_symlink: on Python 3.13+ those return False on EACCES, which
+    # would hand an unreadable user folder's pattern to the bundled copy.
     try:
-        present = user.is_symlink() or user.exists()
+        os.lstat(user)
+        present = True
+    except (FileNotFoundError, NotADirectoryError):
+        present = False
     except OSError:  # cannot tell (e.g. EACCES on the folder): treat as present, fail closed
         present = True
     if present or not bundled.is_file():
@@ -1786,7 +1792,7 @@ class YangerMCPServer:
     def _scan_patterns() -> list[tuple[str, str]]:
         """``[(name, source)]`` of patterns usable as prompts: a well-named dir in the user's or
         the bundled folder whose system.md (picked by _pattern_prompt_path, so a user file
-        shadows the bundled one) _load_pattern_prompt would accept (readable UTF-8, not blank).
+        shadows the bundled one) _load_pattern_prompt_with_source would accept (readable UTF-8, not blank).
         An unreadable entry is skipped, not fatal."""
         names = set()
         for root in (_fabric_patterns_dir(), _bundled_patterns_dir()):
@@ -1816,10 +1822,9 @@ class YangerMCPServer:
 
     async def _get_prompt(self, name: str,
                           arguments: Optional[dict[str, str]]) -> GetPromptResult:
-        prompt, err = await self._load_pattern_prompt(name)
+        prompt, source, err = await self._load_pattern_prompt_with_source(name)
         if err:
             raise ValueError(err["message"])
-        source = _pattern_prompt_path(name)[1]
         # Optional argument: clients often send an unfilled one as "".
         video_id = ((arguments or {}).get("video_id") or "").strip()
         text = prompt
@@ -1948,13 +1953,14 @@ class YangerMCPServer:
                 "the pattern either: install Fabric, or use a client that supports MCP sampling")
         return None, None, error
 
-    async def _load_pattern_prompt(self, pattern: str):
-        """``(system_prompt, error)`` for a Fabric pattern, read from the user's system.md or,
-        when that does not exist, yanger's bundled copy (_pattern_prompt_path says which)."""
+    async def _load_pattern_prompt_with_source(self, pattern: str):
+        """``(system_prompt, "user" | "bundled", error)`` for a Fabric pattern, read from the
+        user's system.md or, when that does not exist, yanger's bundled copy. The source comes
+        from the same resolution as the text, so the label always names the copy served."""
         if not re.fullmatch(r"[A-Za-z0-9_-]+", pattern):
-            return None, {"error": "invalid_arguments", "message": (
+            return None, None, {"error": "invalid_arguments", "message": (
                 f"Invalid pattern name {pattern!r}: use letters, digits, '_' or '-'")}
-        path, _source = _pattern_prompt_path(pattern)
+        path, source = _pattern_prompt_path(pattern)
         reason = ""
         try:
             text = await asyncio.to_thread(path.read_text, encoding="utf-8")
@@ -1965,11 +1971,11 @@ class YangerMCPServer:
         if not text.strip():
             hint = (" Or pass backend='fabric' to let local Fabric resolve it."
                     if shutil.which("fabric") else "")
-            return None, {"error": "pattern_not_found", "pattern": pattern, "message": (
+            return None, None, {"error": "pattern_not_found", "pattern": pattern, "message": (
                 f"No usable pattern prompt at {path}{reason}. Patterns come from Fabric's repo "
                 f"(https://github.com/danielmiessler/fabric) or `fabric --setup`; yanger bundles: "
                 f"{', '.join(_bundled_pattern_names()) or 'none'}.{hint}")}
-        return text, None
+        return text, source, None
 
     async def _sample_pattern(self, ctx, prompt: str, transcript_text: str,
                               model: Optional[str]) -> dict[str, Any]:
@@ -3517,10 +3523,9 @@ class YangerMCPServer:
             return error
         if backend == "sampling":
             # Fail fast on a bad pattern, before fetching the transcript.
-            prompt, error = await self._load_pattern_prompt(pattern)
+            prompt, pattern_source, error = await self._load_pattern_prompt_with_source(pattern)
             if error:
                 return error
-            pattern_source = _pattern_prompt_path(pattern)[1]
 
         # Get transcript (uncapped: fabric needs the full text, not a
         # context-capped excerpt, and the output goes to the subprocess).
@@ -3705,10 +3710,9 @@ class YangerMCPServer:
         if error:
             return error
         if backend == "sampling":
-            _prompt, error = await self._load_pattern_prompt(pattern)
+            _prompt, pattern_source, error = await self._load_pattern_prompt_with_source(pattern)
             if error:
                 return error
-            pattern_source = _pattern_prompt_path(pattern)[1]
 
         # Get video IDs to analyze
         if playlist_id:

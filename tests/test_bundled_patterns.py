@@ -18,6 +18,7 @@ User folders are built in tmp_path with invented prompt text; no network.
 """
 
 import fnmatch
+import os
 import re
 from pathlib import Path
 
@@ -134,6 +135,83 @@ async def test_broken_user_file_is_not_listed_as_bundled(tmp_path, user_dir, how
     with _fabric(False):
         out = await srv._list_fabric_patterns({})
     assert "summarize" not in out["bundled"]
+
+
+@pytest.fixture
+def unreadable_summarize(user_dir):
+    """A real user summarize/system.md inside a chmod-000 folder (EACCES on any stat under it).
+    On Python 3.13+ Path.exists()/is_symlink() return False on EACCES instead of raising."""
+    if os.geteuid() == 0:
+        pytest.skip("root ignores file permissions")
+    _user_pattern(user_dir, "summarize", "USER SUMMARY")
+    (user_dir / "summarize").chmod(0)
+    yield
+    (user_dir / "summarize").chmod(0o755)
+
+
+async def test_unreadable_user_folder_fails_closed(tmp_path, user_dir, unreadable_summarize):
+    cb = Recorder()
+    with _fabric(False):
+        out = await _call(_server(tmp_path), cb, "fabric_analyze",
+                          {"video_id": VID1, "pattern": "summarize"})
+    assert out["error"] == "pattern_not_found"
+    assert str(user_dir / "summarize" / "system.md") in out["message"]
+    assert "unreadable: PermissionError" in out["message"]
+    assert cb.calls == []
+    assert mod._pattern_prompt_path("summarize")[1] == "user"
+
+
+async def test_unreadable_user_folder_is_not_listed_as_bundled(user_dir, unreadable_summarize):
+    listed = await _prompts(YangerMCPServer())
+    assert "summarize" not in listed
+    assert "extract_wisdom" in listed
+    with _fabric(False):
+        out = await YangerMCPServer()._list_fabric_patterns({})
+    assert "summarize" not in out["bundled"]
+
+
+# ---- T3b: the reported source is the copy that was served -------------------------------------
+
+def _vanish_after_first_resolve(monkeypatch, user_file: Path) -> None:
+    """The user's file disappears (a concurrent edit) after the first resolution has been read:
+    any later resolution of the same request would see only the bundled copy."""
+    real = mod._pattern_prompt_path
+    calls = []
+
+    def resolve(name):
+        calls.append(name)
+        if len(calls) > 1 and user_file.exists():
+            user_file.unlink()
+        return real(name)
+    monkeypatch.setattr(mod, "_pattern_prompt_path", resolve)
+
+
+async def test_source_label_matches_served_copy_analyze(tmp_path, user_dir, monkeypatch):
+    _vanish_after_first_resolve(monkeypatch, _user_pattern(user_dir, "summarize", "USER PROMPT"))
+    cb = Recorder()
+    with _fabric(False):
+        out = await _call(_server(tmp_path), cb, "fabric_analyze",
+                          {"video_id": VID1, "pattern": "summarize"})
+    (p,) = cb.calls
+    assert p.systemPrompt == "USER PROMPT"
+    assert out["pattern_source"] == "user"
+
+
+async def test_source_label_matches_served_copy_batch(tmp_path, user_dir, monkeypatch):
+    _vanish_after_first_resolve(monkeypatch, _user_pattern(user_dir, "summarize", "USER PROMPT"))
+    cb = Recorder()
+    with _fabric(False):
+        out = await _call(_server(tmp_path, (VID1,)), cb, "fabric_analyze_batch",
+                          {"pattern": "summarize", "video_ids": [VID1]})
+    assert out["pattern_source"] == "user"
+
+
+async def test_source_label_matches_served_copy_get_prompt(user_dir, monkeypatch):
+    _vanish_after_first_resolve(monkeypatch, _user_pattern(user_dir, "summarize", "USER PROMPT"))
+    async with create_connected_server_and_client_session(YangerMCPServer().server) as c:
+        res = await c.get_prompt("summarize", None)
+    assert res.messages[0].content.text == "USER PROMPT"
+    assert "~/.config/fabric/patterns" in res.description
 
 
 # ---- T4: unknown and invalid names ------------------------------------------------------------
