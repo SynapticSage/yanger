@@ -173,7 +173,8 @@ FABRIC_NOT_INSTALLED = {
 BACKEND_DESCRIPTION = (
     "Runs with local Fabric when it is installed, otherwise on the connected client's own model "
     "via MCP sampling when the client supports it (no local Fabric or API key needed; uses the "
-    "pattern prompts in ~/.config/fabric/patterns/<name>/system.md).")
+    "pattern prompts in ~/.config/fabric/patterns/<name>/system.md, falling back to yanger's "
+    "bundled defaults (summarize, extract_wisdom) when that folder lacks the pattern).")
 BACKEND_SCHEMA = {
     "type": "string",
     "enum": ["auto", "fabric", "sampling"],
@@ -186,6 +187,38 @@ BACKEND_SCHEMA = {
 def _fabric_patterns_dir() -> Path:
     """Where Fabric keeps its pattern prompts (<name>/system.md); the sampling backend reads them."""
     return Path.home() / ".config" / "fabric" / "patterns"
+
+
+def _bundled_patterns_dir() -> Path:
+    """yanger's own default prompts (<name>/system.md, package data; see patterns/README.md)."""
+    return Path(__file__).parent / "patterns"
+
+
+def _bundled_pattern_names() -> list[str]:
+    root = _bundled_patterns_dir()
+    if not root.is_dir():
+        return []
+    return sorted(d.name for d in root.iterdir()
+                  if re.fullmatch(r"[A-Za-z0-9_-]+", d.name) and (d / "system.md").is_file())
+
+
+PATTERN_SOURCE_LABELS = {"user": "from ~/.config/fabric/patterns", "bundled": "bundled with yanger"}
+
+
+def _pattern_prompt_path(pattern: str) -> tuple[Path, str]:
+    """``(path, "user" | "bundled")``: the one shadowing rule for loading AND listing a pattern.
+    The user's system.md wins whenever it is present at all, even blank, a directory or a dangling
+    symlink, so a broken user file fails closed instead of silently becoming the bundled copy.
+    Call only with a name that passed the [A-Za-z0-9_-]+ check (no path traversal)."""
+    user = _fabric_patterns_dir() / pattern / "system.md"
+    bundled = _bundled_patterns_dir() / pattern / "system.md"
+    try:
+        present = user.is_symlink() or user.exists()
+    except OSError:  # cannot tell (e.g. EACCES on the folder): treat as present, fail closed
+        present = True
+    if present or not bundled.is_file():
+        return user, "user"
+    return bundled, "bundled"
 
 
 def _one_line(text: Any, limit: int = 120) -> str:
@@ -1750,39 +1783,43 @@ class YangerMCPServer:
         return TranscriptFetcher.decompress_transcript(row["transcript_text"])
 
     @staticmethod
-    def _scan_patterns() -> list[str]:
-        """Fabric patterns usable as prompts: a well-named dir whose system.md _load_pattern_prompt
-        would accept (readable UTF-8, not blank). An unreadable entry is skipped, not fatal."""
-        root = _fabric_patterns_dir()
-        if not root.is_dir():
-            return []
-        names = []
-        for d in sorted(root.iterdir()):
-            if not re.fullmatch(r"[A-Za-z0-9_-]+", d.name):
-                continue
+    def _scan_patterns() -> list[tuple[str, str]]:
+        """``[(name, source)]`` of patterns usable as prompts: a well-named dir in the user's or
+        the bundled folder whose system.md (picked by _pattern_prompt_path, so a user file
+        shadows the bundled one) _load_pattern_prompt would accept (readable UTF-8, not blank).
+        An unreadable entry is skipped, not fatal."""
+        names = set()
+        for root in (_fabric_patterns_dir(), _bundled_patterns_dir()):
+            if root.is_dir():
+                names.update(d.name for d in root.iterdir()
+                             if re.fullmatch(r"[A-Za-z0-9_-]+", d.name))
+        found = []
+        for name in sorted(names):
+            path, source = _pattern_prompt_path(name)
             try:
-                text = (d / "system.md").read_text(encoding="utf-8")
+                text = path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):  # missing, a directory, unreadable, not UTF-8
                 continue
             if text.strip():
-                names.append(d.name)
-        return names
+                found.append((name, source))
+        return found
 
     async def _list_prompts(self) -> list[Prompt]:
-        names = await asyncio.to_thread(self._scan_patterns)
+        found = await asyncio.to_thread(self._scan_patterns)
         return [Prompt(
             name=name,
-            description=f"Fabric pattern '{name}' (from ~/.config/fabric/patterns)",
+            description=f"Fabric pattern '{name}' ({PATTERN_SOURCE_LABELS[source]})",
             arguments=[PromptArgument(
                 name="video_id", required=False,
                 description="Optional: append this video's CACHED transcript as the input")],
-        ) for name in names]
+        ) for name, source in found]
 
     async def _get_prompt(self, name: str,
                           arguments: Optional[dict[str, str]]) -> GetPromptResult:
         prompt, err = await self._load_pattern_prompt(name)
         if err:
             raise ValueError(err["message"])
+        source = _pattern_prompt_path(name)[1]
         # Optional argument: clients often send an unfilled one as "".
         video_id = ((arguments or {}).get("video_id") or "").strip()
         text = prompt
@@ -1792,7 +1829,8 @@ class YangerMCPServer:
             transcript = await asyncio.to_thread(self._cached_transcript_text, cache, video_id)
             text = prompt + "\n\n" + transcript
         return GetPromptResult(
-            description=f"Fabric pattern '{name}'" + (f" on {video_id}" if video_id else ""),
+            description=(f"Fabric pattern '{name}' ({PATTERN_SOURCE_LABELS[source]})"
+                         + (f" on {video_id}" if video_id else "")),
             messages=[PromptMessage(role="user", content=TextContent(type="text", text=text))])
 
     # ----- Confirmation via MCP elicitation ----------------------------------------------
@@ -1911,11 +1949,12 @@ class YangerMCPServer:
         return None, None, error
 
     async def _load_pattern_prompt(self, pattern: str):
-        """``(system_prompt, error)`` for a Fabric pattern, read from its system.md."""
+        """``(system_prompt, error)`` for a Fabric pattern, read from the user's system.md or,
+        when that does not exist, yanger's bundled copy (_pattern_prompt_path says which)."""
         if not re.fullmatch(r"[A-Za-z0-9_-]+", pattern):
             return None, {"error": "invalid_arguments", "message": (
                 f"Invalid pattern name {pattern!r}: use letters, digits, '_' or '-'")}
-        path = _fabric_patterns_dir() / pattern / "system.md"
+        path, _source = _pattern_prompt_path(pattern)
         reason = ""
         try:
             text = await asyncio.to_thread(path.read_text, encoding="utf-8")
@@ -1928,7 +1967,8 @@ class YangerMCPServer:
                     if shutil.which("fabric") else "")
             return None, {"error": "pattern_not_found", "pattern": pattern, "message": (
                 f"No usable pattern prompt at {path}{reason}. Patterns come from Fabric's repo "
-                f"(https://github.com/danielmiessler/fabric) or `fabric --setup`.{hint}")}
+                f"(https://github.com/danielmiessler/fabric) or `fabric --setup`; yanger bundles: "
+                f"{', '.join(_bundled_pattern_names()) or 'none'}.{hint}")}
         return text, None
 
     async def _sample_pattern(self, ctx, prompt: str, transcript_text: str,
@@ -3480,6 +3520,7 @@ class YangerMCPServer:
             prompt, error = await self._load_pattern_prompt(pattern)
             if error:
                 return error
+            pattern_source = _pattern_prompt_path(pattern)[1]
 
         # Get transcript (uncapped: fabric needs the full text, not a
         # context-capped excerpt, and the output goes to the subprocess).
@@ -3509,6 +3550,7 @@ class YangerMCPServer:
                 **sampled,
                 "transcript_language": transcript_result.get("language"),
                 "backend": "sampling",
+                "pattern_source": pattern_source,  # "user" or "bundled": a fallback is visible
             }
 
         # Build fabric command
@@ -3567,12 +3609,17 @@ class YangerMCPServer:
         # Check if fabric is installed
         fabric_path = shutil.which("fabric")
         if not fabric_path:
-            # No binary, but the prompts on disk are what the sampling backend runs.
+            # No binary, but the prompts on disk are what the sampling backend runs: the user's,
+            # plus yanger's bundled defaults that no user file shadows.
             patterns_dir = _fabric_patterns_dir()
-            if patterns_dir.is_dir():
-                patterns = sorted(p.name for p in patterns_dir.iterdir()
-                                  if (p / "system.md").is_file())
-                out = {"patterns": patterns, "count": len(patterns), "source": "filesystem"}
+            bundled = [n for n in _bundled_pattern_names()
+                       if _pattern_prompt_path(n)[1] == "bundled"]
+            if patterns_dir.is_dir() or bundled:
+                user = ([p.name for p in patterns_dir.iterdir() if (p / "system.md").is_file()]
+                        if patterns_dir.is_dir() else [])
+                patterns = sorted(set(user) | set(bundled))
+                out = {"patterns": patterns, "count": len(patterns), "source": "filesystem",
+                       "bundled": bundled}
                 if self._sampling_context() is None:
                     out["note"] = ("Fabric is not installed and this MCP client does not support "
                                    "sampling, so fabric_analyze cannot run these patterns here.")
@@ -3661,6 +3708,7 @@ class YangerMCPServer:
             _prompt, error = await self._load_pattern_prompt(pattern)
             if error:
                 return error
+            pattern_source = _pattern_prompt_path(pattern)[1]
 
         # Get video IDs to analyze
         if playlist_id:
@@ -3718,7 +3766,7 @@ class YangerMCPServer:
                 "transcript_language": result.get("transcript_language"),
             }
             # Sampling-only fields: keep maxTokens truncation visible per video.
-            for key in ("sampled_model", "stop_reason"):
+            for key in ("sampled_model", "stop_reason", "pattern_source"):
                 if key in result:
                     entry[key] = result[key]
             results.append(entry)
@@ -3759,7 +3807,7 @@ class YangerMCPServer:
                 if _record(video_id, result):
                     break
 
-        return {
+        out = {
             "pattern": pattern,
             "model": model,
             "total_videos": len(video_ids),
@@ -3770,6 +3818,9 @@ class YangerMCPServer:
             "source": playlist_id or "video_ids",
             "backend": backend,
         }
+        if backend == "sampling":
+            out["pattern_source"] = pattern_source
+        return out
 
     async def run(self) -> None:
         """Run the MCP server."""

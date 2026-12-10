@@ -87,6 +87,8 @@ where = ["src"]
 [tool.setuptools.package-data]
 yanger = [
     "app.tcss",
+    "patterns/*/system.md",
+    "patterns/README.md",
 ]
 
 [tool.black]
