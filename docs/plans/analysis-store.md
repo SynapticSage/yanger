@@ -18,7 +18,7 @@ ends with a build order in which every step names its tests.
 | **4.6** | This plan. An `analyses` table keyed by (video_id, pattern, model, prompt hash), and a nightly **distill** step that writes a summary, key claims, topics and entities per video, exported beside the transcript. Roadmap deps: none (this plan proposes H.4). |
 | **4.9** | Todo (a sibling chain is building it). Corpus-level MCP tools, among them `get_video` (metadata, transcript status and analyses in one call). |
 | **4.10** | Done. `data/manifest.jsonl` plus `data/transcripts/<id>.json/.txt`, written by `scripts/daily-transcripts/export_new.py`; `yanger import-transcripts` rebuilds the cache from them. |
-| **S33** | Open proposal: rewrite stale transcript exports instead of failing the nightly job. |
+| **4.13** | The nightly export rewrites a stale transcript export (one whose file no longer matches the cache) instead of failing, and counts the rewrites in the Oxen commit. Was proposal S33. |
 | **Fabric** | An external CLI (`fabric --pattern <name>`) that runs a named prompt, a **pattern**, over stdin. Patterns live in `~/.config/fabric/patterns/<name>/system.md`. |
 | **MCP sampling** | The MCP client runs a prompt on its own model for the server (`create_message`). The client chooses the model; the server can only send a hint, and the reply names the model actually used (`r.model`). |
 | **Prompt hash** | sha256 of the exact prompt text that produced an output, so an edited prompt is a different analysis. |

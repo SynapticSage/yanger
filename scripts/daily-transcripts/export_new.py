@@ -13,7 +13,8 @@ these files.
 
 An existing <video_id>.json that no longer matches the cache ('stale_file', e.g. the
 transcript was re-fetched in the app) is rewritten from the cache, with its .txt (roadmap
-4.13); each rewritten id is printed, and so is `rewrote N stale transcripts ...` on every
+4.13); if the row now has no text, the old .txt is removed and counted. Each rewritten id
+is printed, and so is `rewrote N stale transcripts ...` on every
 run that writes MANIFEST, even when N is 0: run.sh puts N in the Oxen commit message, and
 the old version stays in Oxen history.
 
@@ -95,7 +96,7 @@ def main(cache_db: Path, out_dir: Path, manifest: Path) -> int:
         return 1
 
     # Rewrite every stale file from the cache (roadmap 4.13); try them all before failing.
-    rewrote, rewrite_failed = [], []
+    rewrote, rewrite_failed, removed_txt = [], [], 0
     for r in stale:
         video_id = r['video_id']
         ok, error = cache.export_transcript(video_id, out_dir)
@@ -109,6 +110,13 @@ def main(cache_db: Path, out_dir: Path, manifest: Path) -> int:
         else:
             print(f"  rewrote {video_id}")
             rewrote.append(video_id)
+            # export_transcript writes no .txt for a row without text: drop the old one,
+            # which no longer matches the new .json.
+            txt = out_dir / f"{video_id}.txt"
+            if txt.exists() and not cache.get_transcript(video_id)['transcript_text']:
+                txt.unlink()
+                print(f"  removed {txt.name} (the cache has no text for it)")
+                removed_txt += 1
     if rewrite_failed:
         print(f"{len(rewrite_failed)} stale_file could not be rewritten to match the cache",
               file=sys.stderr)
@@ -118,8 +126,10 @@ def main(cache_db: Path, out_dir: Path, manifest: Path) -> int:
                   f"the next clean run lists them)", file=sys.stderr)
         print(f"manifest NOT written: {manifest} is left as it was", file=sys.stderr)
         return 1
+    removed_note = (f"; removed {removed_txt} .txt the cache has no text for"
+                    if removed_txt else "")
     print(f"rewrote {len(rewrote)} stale transcripts in {out_dir} "
-          f"(old versions stay in Oxen history)")
+          f"(old versions stay in Oxen history{removed_note})")
 
     manifest.parent.mkdir(parents=True, exist_ok=True)
     tmp = manifest.with_suffix(".jsonl.tmp")

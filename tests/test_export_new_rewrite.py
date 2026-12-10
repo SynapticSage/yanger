@@ -203,3 +203,61 @@ def test_run_sh_parses_the_count_into_the_commit_message(source, data_dir, capsy
         ["bash", "-c", f'set -euo pipefail\nexport_out="$1"\n{parse}\necho "$rewrote"',
          "bash", out], capture_output=True, text=True, check=True)
     assert result.stdout.strip() == "1"
+
+
+def test_run_sh_fails_when_the_export_prints_no_count():
+    text = (SCRIPTS / "run.sh").read_text(encoding="utf-8")
+    parse = re.search(r"^rewrote=\$\(sed .*$", text, re.M).group(0)
+    guard = re.search(r"^\[ -n \"\$rewrote\" \] \|\| fail .*$", text, re.M).group(0)
+    script = ('set -euo pipefail\nfail() { echo "FAIL: $*" >&2; exit 1; }\n'
+              f'export_out="$1"\n{parse}\n{guard}\necho "ok $rewrote"')
+    missing = subprocess.run(["bash", "-c", script, "bash", "exported 0 new transcripts\n"],
+                             capture_output=True, text=True)
+    assert missing.returncode == 1
+    assert "printed no rewrite count" in missing.stderr
+    present = subprocess.run(["bash", "-c", script, "bash", "rewrote 0 stale transcripts in x\n"],
+                             capture_output=True, text=True)
+    assert present.returncode == 0 and present.stdout.strip() == "ok 0"
+
+
+# ----- rewrite edge cases ---------------------------------------------------------------
+
+def test_rewrite_that_still_differs_fails_and_keeps_manifest(source, data_dir, capsys,
+                                                             monkeypatch):
+    # The cache row changes during the run: the rewritten file still differs from the row
+    # the check read, so the run fails rather than write a manifest that contradicts it.
+    assert _export(source, data_dir) == 0
+    before = (data_dir / "manifest.jsonl").read_bytes()
+    _store(source, VID_A, ["a re-fetched transcript"])
+
+    def export_transcript(self, vid, directory, **kw):
+        (directory / f"{vid}.json").write_text('{"changed": "again"}', encoding="utf-8")
+        return True, None
+    monkeypatch.setattr(PersistentCache, "export_transcript", export_transcript)
+    capsys.readouterr()
+
+    assert _export(source, data_dir) == 1
+    captured = capsys.readouterr()
+    assert f"stale_file {VID_A} (rewritten, but still differs from the cache" in captured.err
+    assert "1 stale_file could not be rewritten" in captured.err
+    assert "manifest NOT written" in captured.err
+    assert "rewrote 1 stale" not in captured.out
+    assert (data_dir / "manifest.jsonl").read_bytes() == before
+
+
+def test_rewrite_removes_a_txt_the_cache_has_no_text_for(source, data_dir, capsys):
+    # A re-cached row with JSON but no text: export_transcript writes no .txt, so the old
+    # one would sit beside the new .json and contradict it. The rewrite removes it, loudly.
+    assert _export(source, data_dir) == 0
+    assert _file(data_dir, VID_A, "txt").is_file()
+    new_json = json.dumps([{"start": 0.0, "duration": 1.0, "text": "json only"}])
+    source.cache_transcript(VID_A, None, new_json, "en", True, "SUCCESS")
+    capsys.readouterr()
+
+    assert _export(source, data_dir) == 0
+    out = capsys.readouterr().out
+    assert not _file(data_dir, VID_A, "txt").exists()
+    assert _sha(_file(data_dir, VID_A)) == _manifest(data_dir)[VID_A]["transcript_sha256"]
+    assert f"removed {VID_A}.txt" in out
+    assert re.search(r"^rewrote 1 stale transcripts .*removed 1 \.txt", out, re.M)
+    assert _file(data_dir, VID_B, "txt").is_file()             # untouched
