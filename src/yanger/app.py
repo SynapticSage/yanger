@@ -452,7 +452,7 @@ class YouTubeRangerApp(App):
             self.api_client = None
         except Exception as e:
             self.notify(
-                f"Authentication error: {e}\n"
+                f"Authentication error: {escape_markup(str(e))}\n"
                 "Running in offline mode (virtual playlists only).\n"
                 "Run 'yanger auth' to re-authenticate.",
                 severity="warning",
@@ -503,7 +503,7 @@ class YouTubeRangerApp(App):
                     # Update status
                     if self.status_bar:
                         self.status_bar.update_status(
-                            f"Loaded {len(self.playlists)} playlists [cached]",
+                            escape_markup(f"Loaded {len(self.playlists)} playlists [cached]"),
                             f"{self.api_client.get_quota_remaining()}/10000"
                         )
                     
@@ -702,7 +702,7 @@ class YouTubeRangerApp(App):
                     # Update status
                     if self.status_bar:
                         self.status_bar.update_context(
-                            f"{playlist.title} ({len(self.current_videos)} videos) [cached]"
+                            escape_markup(f"{playlist.title} ({len(self.current_videos)} videos) [cached]")
                         )
                         
                     logger.debug(f"Loaded {len(cached_videos)} videos from cache for {playlist.title}")
@@ -757,7 +757,7 @@ class YouTubeRangerApp(App):
             if self.status_bar:
                 quota_info = f"{self.api_client.get_quota_remaining()}/10000"
                 self.status_bar.update_context(
-                    f"{playlist.title} ({len(self.current_videos)} videos)"
+                    f"{escape_markup(playlist.title)} ({len(self.current_videos)} videos)"
                 )
                 self.status_bar.update_status("", quota_info)
                 
@@ -1681,7 +1681,7 @@ class YouTubeRangerApp(App):
         """Handle marks changed message."""
         if self.status_bar and self.current_playlist:
             # Update context to show Mrk indicator
-            playlist_info = f"{self.current_playlist.title} ({len(self.current_videos)} videos)"
+            playlist_info = f"{escape_markup(self.current_playlist.title)} ({len(self.current_videos)} videos)"
             self.status_bar.update_context(playlist_info, marked_count=message.count)
             
             # Clear the status message if no marks
@@ -1899,7 +1899,7 @@ class YouTubeRangerApp(App):
                 # Cut current video
                 video = video_column.videos[video_column.selected_index]
                 self._clipboard.cut([video], self.current_playlist.id)
-                msg = f"Cut: {video.title}"
+                msg = f"Cut: {escape_markup(video.title)}"
                 # Log clipboard operation
                 if self.command_logger:
                     self.command_logger.log_clipboard("cut", 1, source=self.current_playlist.title)
@@ -1927,7 +1927,7 @@ class YouTubeRangerApp(App):
                 # Copy current video
                 video = video_column.videos[video_column.selected_index]
                 self._clipboard.copy([video], self.current_playlist.id)
-                msg = f"Copied: {video.title}"
+                msg = f"Copied: {escape_markup(video.title)}"
                 # Log clipboard operation
                 if self.command_logger:
                     self.command_logger.log_clipboard("copy", 1, source=self.current_playlist.title)
@@ -2113,7 +2113,7 @@ class YouTubeRangerApp(App):
                 
                 self.notify(
                     f"Exported {stats['real_playlist_count']} real and "
-                    f"{stats['virtual_playlist_count']} virtual playlists to {output_path}",
+                    f"{stats['virtual_playlist_count']} virtual playlists to {escape_markup(str(output_path))}",
                     timeout=5
                 )
                 
@@ -2177,7 +2177,8 @@ class YouTubeRangerApp(App):
                             writer.writerows(export_data["videos"])
                 
                 self.notify(
-                    f"Exported {len(self.current_videos)} videos from '{self.current_playlist.title}' to {output_path}",
+                    f"Exported {len(self.current_videos)} videos from '{escape_markup(self.current_playlist.title)}' "
+                    f"to {escape_markup(str(output_path))}",
                     timeout=5
                 )
                 
@@ -3165,7 +3166,7 @@ class YouTubeRangerApp(App):
         formatted_stats = analyzer.format_stats(stats, detailed=detailed)
         
         # Use notify with longer timeout for stats
-        self.notify(formatted_stats, timeout=30)
+        self.notify(escape_markup(formatted_stats), timeout=30)
     
     async def find_duplicates(self, args: List[str]) -> None:
         """Find duplicate videos in current playlist or across all playlists.
@@ -3203,7 +3204,7 @@ class YouTubeRangerApp(App):
             # Find cross-playlist duplicates
             duplicates = detector.find_duplicates_across(all_playlist_videos)
             formatted = detector.format_duplicates(duplicates)
-            self.notify(formatted, timeout=30)
+            self.notify(escape_markup(formatted), timeout=30)
             
         else:
             # Find duplicates in current playlist
@@ -3216,4 +3217,4 @@ class YouTubeRangerApp(App):
             
             # Format and display
             formatted = detector.format_duplicates(duplicates)
-            self.notify(formatted, timeout=20)
+            self.notify(escape_markup(formatted), timeout=20)

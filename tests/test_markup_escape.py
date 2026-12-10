@@ -16,7 +16,7 @@ import yanger.app as appmod
 import yanger.core.transcript_fetcher as fetcher_mod
 from yanger.app import YouTubeRangerApp
 from yanger.core.custom_command import CommandSpec
-from yanger.ui.confirmation_modal import ConfirmationModal
+from yanger.ui.rename_modal import RenameModal
 from yanger.ui.markup import escape_markup
 
 
@@ -221,16 +221,33 @@ async def test_special_playlist_refusal_shows_title():
 
 # ----- the real widget -----------------------------------------------------------------
 
-async def test_confirmation_modal_renders_escaped_details():
+async def test_run_confirm_modal_renders_template_in_real_widget():
+    """The modal :run builds, mounted for real: the template's '[Music]' is on screen."""
+    app = _fake_app(commands={"m": {"run": "echo [Music] {url}", "confirm": True}},
+                    selection=[_video("a")])
+    await YouTubeRangerApp.handle_run_command(app, ["m"])
+
     class Host(App):
         pass
 
     host = Host()
     async with host.run_test() as pilot:
-        await host.push_screen(ConfirmationModal(details=escape_markup("Command: [Music]")))
+        await host.push_screen(app.pushed[0])
         await pilot.pause()
         details = host.screen.query_one(".modal-details", Static)
-        assert str(details.render()) == "Command: [Music]"
+        assert str(details.render()) == "Command: echo [Music] {url}"
+
+
+async def test_rename_modal_shows_current_name_in_real_widget():
+    class Host(App):
+        pass
+
+    host = Host()
+    async with host.run_test() as pilot:
+        await host.push_screen(RenameModal("video", "v1", "[Music] Song [Official Video]"))
+        await pilot.pause()
+        current = host.screen.query_one("#current_name", Static)
+        assert str(current.render()) == "Current: [Music] Song [Official Video]"
 
 
 async def test_auto_generated_language_suffix_is_shown(monkeypatch):
@@ -255,3 +272,161 @@ def test_cache_expire_shows_playlist_id_literally():
                           notify=lambda msg, **kw: toasts.append(msg))
     YouTubeRangerApp.execute_command(app, ":cache expire [PL]")
     assert shown(toasts[-1]) == "Expired cache for playlist [PL]"
+
+
+# ----- review round 1: toasts and status lines the first sweep missed ---------------------
+
+class _Clip:
+    def __init__(self):
+        self.items = []
+
+    def cut(self, videos, pid):
+        self.items = list(videos)
+
+    copy = cut
+
+    def __len__(self):
+        return len(self.items)
+
+
+def _ranger_app(title):
+    toasts = []
+    column = SimpleNamespace(get_marked_videos=lambda: [], selected_index=0,
+                             videos=[_video("v1", title)])
+    app = SimpleNamespace(
+        miller_view=SimpleNamespace(video_column=column), command_logger=None,
+        _clipboard=_Clip(), current_playlist=SimpleNamespace(id="PL", title="p"),
+        status_bar=None, api_client=None, toasts=toasts,
+        notify=lambda msg, **kw: toasts.append(msg))
+    return app
+
+
+@pytest.mark.parametrize("command, verb", [("d", "Cut"), ("y", "Copied")])
+async def test_cut_and_copy_toasts_show_title(command, verb):
+    app = _ranger_app("[Music] Song [Official Video]")
+    await YouTubeRangerApp.execute_ranger_command(app, command)
+    assert shown(app.toasts[-1]) == f"{verb}: [Music] Song [Official Video]"
+
+
+async def test_authentication_error_is_shown_literally(monkeypatch):
+    def boom():
+        raise RuntimeError("[Errno] token unreadable")
+    monkeypatch.setattr(appmod, "YouTubeAuth", boom)
+    toasts = []
+    app = SimpleNamespace(notify=lambda msg, **kw: toasts.append(msg))
+    await YouTubeRangerApp.setup_authentication(app)
+    assert shown(toasts[-1]).startswith("Authentication error: [Errno] token unreadable\n")
+    assert app.offline_mode is True
+
+
+class _Bar:
+    def __init__(self):
+        self.contexts, self.statuses = [], []
+
+    def update_context(self, context, marked_count=0):
+        self.contexts.append(context)
+
+    def update_status(self, status, quota=""):
+        self.statuses.append(status)
+
+
+def _loader_app(cached_videos=None, api_videos=()):
+    from yanger.models import Video
+    api_videos = [Video(id=v, playlist_item_id=v, title="t", channel_title="c")
+                  for v in api_videos]
+    return SimpleNamespace(
+        miller_view=None, status_bar=_Bar(), playlists=[],
+        api_client=SimpleNamespace(get_quota_remaining=lambda: 9000,
+                                   get_playlist_items=lambda *a: list(api_videos)),
+        _cache=SimpleNamespace(get_videos=lambda pid: cached_videos,
+                               set_videos=lambda pid, vids: None,
+                               get_playlists=lambda: [SimpleNamespace(title="x")]),
+        _append_special_playlists=lambda: None, _append_virtual_playlists=lambda: None,
+        notify=lambda msg, **kw: None)
+
+
+def _playlist(title):
+    from yanger.models import Playlist
+    return Playlist(id="PL1", title=title, item_count=1)
+
+
+async def test_cached_playlist_context_shows_title_and_cached_suffix():
+    app = _loader_app(cached_videos=[_video("v1")])
+    await YouTubeRangerApp.load_playlist_videos(app, _playlist("[Music] Mix"))
+    assert shown(app.status_bar.contexts[-1]) == "[Music] Mix (1 videos) [cached]"
+
+
+async def test_fetched_playlist_context_shows_title():
+    app = _loader_app(cached_videos=None, api_videos=["v1", "v2"])
+    await YouTubeRangerApp.load_playlist_videos(app, _playlist("[Music] Mix"))
+    assert shown(app.status_bar.contexts[-1]) == "[Music] Mix (2 videos)"
+
+
+async def test_cached_playlists_status_shows_cached_suffix():
+    app = _loader_app()
+    await YouTubeRangerApp.load_playlists(app)
+    assert shown(app.status_bar.statuses[-1]) == "Loaded 1 playlists [cached]"
+
+
+def test_marks_changed_context_shows_title():
+    app = SimpleNamespace(status_bar=_Bar(), api_client=None, current_videos=[_video("a")],
+                          current_playlist=SimpleNamespace(title="[Music] Mix"))
+    YouTubeRangerApp.on_marks_changed(app, SimpleNamespace(count=2))
+    assert shown(app.status_bar.contexts[-1]) == "[Music] Mix (1 videos)"
+
+
+def _real_videos():
+    from yanger.models import Video
+    return [Video(id=f"v{i}", playlist_item_id=f"i{i}", title="[Music] Song",
+                  channel_title="[Live] Channel", duration="PT3M", view_count=10 + i)
+            for i in range(2)]
+
+
+async def test_stats_toast_shows_titles():
+    toasts = []
+    app = SimpleNamespace(current_videos=_real_videos(),
+                          current_playlist=SimpleNamespace(title="[Music] Mix"),
+                          notify=lambda msg, **kw: toasts.append(msg))
+    await YouTubeRangerApp.show_statistics(app, ["detailed"])
+    from yanger.statistics import PlaylistAnalyzer
+    analyzer = PlaylistAnalyzer()
+    expected = analyzer.format_stats(analyzer.analyze(app.current_videos, "[Music] Mix"),
+                                     detailed=True)
+    assert "[Music] Song" in expected
+    assert shown(toasts[-1]) == expected
+
+
+async def test_duplicates_toast_shows_titles():
+    toasts = []
+    app = SimpleNamespace(current_videos=_real_videos(),
+                          current_playlist=SimpleNamespace(title="[Music] Mix"),
+                          notify=lambda msg, **kw: toasts.append(msg))
+    await YouTubeRangerApp.find_duplicates(app, [])
+    assert "📹 [Music] Song" in shown(toasts[-1])
+    assert "📺 [Live] Channel" in shown(toasts[-1])
+    assert "• [Music] Mix" in shown(toasts[-1])
+
+
+async def test_duplicates_across_playlists_toast_shows_names():
+    from yanger.models import Playlist
+    toasts = []
+    pls = [Playlist(id="A", title="[Music] A"), Playlist(id="B", title="[Live] B")]
+    video = _real_videos()[0]
+    app = SimpleNamespace(playlists=pls, _cache=SimpleNamespace(get_videos=lambda pid: [video]),
+                          notify=lambda msg, **kw: toasts.append(msg))
+    await YouTubeRangerApp.find_duplicates(app, ["all"])
+    assert "• [Music] A" in shown(toasts[-1])
+    assert "• [Live] B" in shown(toasts[-1])
+
+
+async def test_export_toast_shows_playlist_title_and_path(tmp_path):
+    from yanger.models import Playlist
+    toasts = []
+    out = tmp_path / "[x].json"
+    app = SimpleNamespace(
+        api_client=None, _cache=None, command_logger=None, current_videos=_real_videos(),
+        current_playlist=Playlist(id="PL", title="[Music] Mix"),
+        notify=lambda msg, **kw: toasts.append(msg))
+    await YouTubeRangerApp.handle_export_command(app, [str(out)])
+    assert out.exists()
+    assert shown(toasts[-1]) == f"Exported 2 videos from '[Music] Mix' to {out}"

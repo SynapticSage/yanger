@@ -11,6 +11,8 @@ from textual.screen import ModalScreen
 from textual.message import Message
 from textual.validation import Length
 
+from .markup import escape_markup
+
 
 class ItemRenamed(Message):
     """Message sent when an item is renamed."""
@@ -100,7 +102,7 @@ class RenameModal(ModalScreen):
                 yield Static(title_text, id="title")
             
             with Vertical():
-                yield Static(f"Current: {self.current_name}", id="current_name")
+                yield Static(f"Current: {escape_markup(self.current_name)}", id="current_name")
                 
                 yield Static("New name:")
                 yield Input(
