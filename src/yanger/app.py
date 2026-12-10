@@ -211,8 +211,10 @@ class YouTubeRangerApp(App):
         self._transcript_worker = None  # the paced marked-video transcript fetch (g t)
         self.playlists_loaded: bool = False  # Track if playlists have been loaded
         
-        # Settings
-        self.settings = load_settings()
+        # Settings. Config problems (a removed key, a bad value) are logged now and shown
+        # once in on_mount, next to the keybinding warnings: a log line is invisible here.
+        self._config_warnings: List[str] = []
+        self.settings = load_settings(warnings=self._config_warnings)
         
         # User key overrides (roadmap 3.5). Applied on every construction, which also resets
         # the process-global registry; warnings are logged now and shown once in on_mount.
@@ -256,7 +258,9 @@ class YouTubeRangerApp(App):
         yield self.command_input
         
         # Status bar at bottom (below command input when visible)
-        yield StatusBar(id="status-bar")
+        yield StatusBar(id="status-bar",
+                        warning_threshold=self.settings.youtube.quota_warning_threshold,
+                        critical_threshold=self.settings.youtube.quota_critical_threshold)
 
         # Help is a ModalScreen pushed on demand (see action_help), not an embedded widget.
     
@@ -296,8 +300,8 @@ class YouTubeRangerApp(App):
         keymap = registry.binding_keymap()  # empty unless _KEYMAP_SUPPORTED (see __init__)
         if keymap:
             self.set_keymap(keymap)
-        for warning in self._keybinding_warnings:
-            self.notify(warning, severity="warning", timeout=10)
+        for warning in self._config_warnings + self._keybinding_warnings:
+            self.notify(escape_markup(warning), severity="warning", timeout=10)
         try:
             # Best-effort: ensure our CSS is loaded even when running from a
             # different working directory (e.g. editable installs, tests)
@@ -2876,6 +2880,12 @@ class YouTubeRangerApp(App):
             details = "This will permanently remove it from the playlist."
         else:
             self.notify("No video selected", severity="warning")
+            return
+
+        # ui.confirm_delete: false skips the dialog. `u` undoes a video delete; gd (no undo)
+        # always asks.
+        if not self.settings.ui.confirm_delete:
+            await self.execute_delete_videos(videos_to_delete)
             return
         
         # Show confirmation dialog

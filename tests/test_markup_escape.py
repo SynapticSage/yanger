@@ -190,6 +190,7 @@ def _delete_app(video_title="v", playlist_title="p", special=False):
     column = SimpleNamespace(get_marked_videos=lambda: [], selected_index=0,
                              videos=[_video("a", video_title)])
     app = SimpleNamespace(
+        settings=SimpleNamespace(ui=SimpleNamespace(confirm_delete=True)),
         miller_view=SimpleNamespace(video_column=column),
         current_playlist=SimpleNamespace(title=playlist_title, is_special=special),
         current_videos=[], pushed=[], toasts=[])

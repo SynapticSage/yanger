@@ -179,8 +179,11 @@ def reset(reset_token: bool, reset_cache: bool, reset_config: bool, yes: bool):
     """Reset various application data.
 
     Targets the REAL paths yanger uses: the token via the shared resolver, the cache
-    at ~/.cache/yanger, and the user config at ~/.config/yanger/config.yaml. Each
-    destructive action prompts for confirmation unless --yes is given.
+    directory default_cache_dir() resolves ($YANGER_CACHE_DIR, else config.yaml's
+    cache.directory, else ~/.cache/yanger), and the user config at
+    ~/.config/yanger/config.yaml. Each destructive action prompts for confirmation
+    unless --yes is given. It refuses to delete a cache directory that holds no cache.db
+    or that is your home directory or one of its parents.
     """
     if not any([reset_token, reset_cache, reset_config]):
         console.print("Nothing to reset. Use --help to see options.")
@@ -200,6 +203,14 @@ def reset(reset_token: bool, reset_cache: bool, reset_config: bool, yes: bool):
         # default_cache_dir() is the same resolver PersistentCache uses, so this can
         # never target a stale path (previously removed a nonexistent ./.yanger_cache).
         cache_dir = default_cache_dir()
+        # cache.directory is settable, so never rmtree a folder yanger does not own.
+        from rich.markup import escape
+        if cache_dir.exists() and (Path.home().resolve().is_relative_to(cache_dir.resolve())
+                                   or not (cache_dir / "cache.db").exists()):
+            console.print(f"[red]Refusing to delete {escape(str(cache_dir))}:[/red] it holds no "
+                          "cache.db, or it is your home directory or one of its parents. "
+                          "Check cache.directory in config.yaml and $YANGER_CACHE_DIR.")
+            sys.exit(1)
         if cache_dir.exists():
             if yes or click.confirm(f"Delete offline cache ({cache_dir})? This cannot be undone."):
                 import shutil
@@ -1072,7 +1083,8 @@ def import_transcripts(data_dir: Path, overwrite: bool):
 
     Reads DATA_DIR/manifest.jsonl and DATA_DIR/transcripts/<id>.json, as written by
     scripts/daily-transcripts/export_new.py, and writes each transcript plus its
-    full-text index into the cache ($YANGER_CACHE_DIR or ~/.cache/yanger). A manifest
+    full-text index into the cache (default_cache_dir(): $YANGER_CACHE_DIR, else
+    config.yaml's cache.directory, else ~/.cache/yanger). A manifest
     source of null means the cache did not record whether the api or yt-dlp fetched it.
     Exits 1 if any row conflicts, any file or manifest line is missing or damaged, or a
     transcripts/*.json is not in the manifest; every valid row is still imported.

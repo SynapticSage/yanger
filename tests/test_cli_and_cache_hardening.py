@@ -77,6 +77,7 @@ def test_reset_requires_confirmation_without_yes(monkeypatch, tmp_path):
     home = _sandbox_home(monkeypatch, tmp_path)
     cache_dir = default_cache_dir()
     cache_dir.mkdir(parents=True)
+    (cache_dir / "cache.db").write_text("x")   # reset only deletes a dir that holds a cache
 
     result = CliRunner().invoke(cli, ["reset", "--reset-cache"], input="n\n")
 

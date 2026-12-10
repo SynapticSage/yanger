@@ -3,14 +3,16 @@
 The keys are dotted paths into `Settings` (`transcripts.proxy.enabled`). A value's type
 comes from the dataclass field, so `:set` parses and checks it before anything is stored.
 
-Many `Settings` fields are read by nothing in yanger (UNUSED). `:set` refuses them by
-name instead of appearing to work. Keybindings live in keybindings.yaml, not here, and
-`commands.<name>` keeps its own branch in the app.
+Every `Settings` field is settable. Keys that were removed because nothing read them
+(settings.REMOVED_KEYS) are refused by name. Keybindings live in keybindings.yaml, not
+here, and `commands.<name>` keeps its own branch in the app.
 """
 import os
 from dataclasses import fields, is_dataclass
 from typing import Any, Dict, List, Optional, Union, get_args, get_origin, get_type_hints
 from urllib.parse import urlsplit
+
+from .settings import QUOTA_THRESHOLD_RANGE, REMOVED_KEYS, TTL_DAYS_RANGE
 
 NOW = "applies now"
 NEXT_LOAD = "applies the next time the playlist list loads (gR)"
@@ -20,6 +22,10 @@ MCP_START = "takes effect when the MCP server next starts"
 # key -> when a change takes effect (checked against where each field is read).
 SETTABLE: Dict[str, str] = {
     "ui.colorscheme": NOW,
+    "ui.confirm_delete": NOW,
+    "cache.directory": NEXT_START,
+    "cache.ttl_days": NEXT_START,
+    "cache.auto_cleanup": NEXT_START,
     "cache.load_on_startup": NEXT_START,
     "cache.show_all_virtual_playlists": NEXT_LOAD,
     "cache.auto_fetch_metadata": NOW,
@@ -40,27 +46,21 @@ SETTABLE: Dict[str, str] = {
     "transcripts.proxy.webshare_locations": NOW,
     "youtube.client_secrets_file": NEXT_START,
     "youtube.token_file": NEXT_START,
+    "youtube.quota_warning_threshold": NEXT_START,
+    "youtube.quota_critical_threshold": NEXT_START,
     "mcp.allow_custom_commands": MCP_START,
     "transcripts.fetch_gap_min_seconds": MCP_START,
     "transcripts.fetch_gap_max_seconds": MCP_START,
 }
 
-# Fields in Settings that no code reads (the cache, for one, is built without settings).
-UNUSED = frozenset({
-    "ui.show_hidden", "ui.preview_lines", "ui.column_ratios", "ui.show_icons",
-    "ui.confirm_delete", "ui.auto_refresh", "ui.refresh_interval",
-    "cache.enabled", "cache.persistent", "cache.directory", "cache.ttl_days",
-    "cache.auto_cleanup", "cache.max_size_mb",
-    "transcripts.store_in_db", "transcripts.store_compressed",
-    "youtube.max_results_per_page", "youtube.quota_warning_threshold",
-    "youtube.quota_critical_threshold",
-})
-
 ALIASES = {"transcript_command": "transcripts.transcript_command"}
 CHOICES = {"transcripts.proxy.type": ("generic", "webshare")}
 BOUNDS = {"cache.auto_fetch_batch_size": (1, 50),  # the API takes at most 50 ids a call
           "transcripts.fetch_gap_min_seconds": (0, 3600),
-          "transcripts.fetch_gap_max_seconds": (0, 3600)}
+          "transcripts.fetch_gap_max_seconds": (0, 3600),
+          "cache.ttl_days": TTL_DAYS_RANGE,
+          "youtube.quota_warning_threshold": QUOTA_THRESHOLD_RANGE,
+          "youtube.quota_critical_threshold": QUOTA_THRESHOLD_RANGE}
 SECRETS = frozenset({"transcripts.proxy.webshare_password"})
 URL_KEYS = frozenset({"transcripts.proxy.http_url", "transcripts.proxy.https_url"})
 
@@ -90,8 +90,8 @@ def resolve_key(raw: str) -> str:
     key = ALIASES.get(raw.strip().lower(), raw.strip().lower())
     if key in SETTABLE:
         return key
-    if key in UNUSED:
-        raise SettingError(f"nothing in yanger reads {key} yet, so setting it would do nothing")
+    if key in REMOVED_KEYS or key.startswith("keybindings."):
+        raise SettingError(f"{key} was removed: nothing in yanger read it")
     raise SettingError(f"unknown setting {raw!r}; sections: {', '.join(SECTIONS)}")
 
 

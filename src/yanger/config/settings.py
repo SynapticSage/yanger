@@ -7,7 +7,7 @@ Handles loading and merging configuration from multiple sources.
 import logging
 import os
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional, Tuple
 import yaml
 from dataclasses import dataclass, field
 
@@ -18,60 +18,17 @@ logger = logging.getLogger(__name__)
 class UISettings:
     """UI-related settings."""
     colorscheme: str = "default"
-    show_hidden: bool = False  # Show private playlists
-    preview_lines: int = 10
-    column_ratios: list = field(default_factory=lambda: [0.3, 0.4, 0.3])
-    show_icons: bool = True
-    confirm_delete: bool = True
-    auto_refresh: bool = False
-    refresh_interval: int = 300  # seconds
-
-
-@dataclass
-class KeybindingSettings:
-    """Keybinding configuration."""
-    quit: list = field(default_factory=lambda: ['q', 'Q'])
-    help: list = field(default_factory=lambda: ['?'])
-    command: list = field(default_factory=lambda: [':'])
-    search: list = field(default_factory=lambda: ['/'])
-    
-    # Navigation
-    up: list = field(default_factory=lambda: ['k'])
-    down: list = field(default_factory=lambda: ['j'])
-    left: list = field(default_factory=lambda: ['h'])
-    right: list = field(default_factory=lambda: ['l'])
-    top: list = field(default_factory=lambda: ['g', 'g'])
-    bottom: list = field(default_factory=lambda: ['G'])
-    
-    # Selection
-    mark: list = field(default_factory=lambda: [' '])  # space
-    visual: list = field(default_factory=lambda: ['v'])
-    unselect_all: list = field(default_factory=lambda: ['u', 'v'])
-    invert_selection: list = field(default_factory=lambda: ['V'])
-    
-    # Operations
-    copy: list = field(default_factory=lambda: ['y', 'y'])
-    cut: list = field(default_factory=lambda: ['d', 'd'])
-    paste: list = field(default_factory=lambda: ['p', 'p'])
-    delete: list = field(default_factory=lambda: ['d', 'D'])
-    rename: list = field(default_factory=lambda: ['c', 'w'])
-    
-    # Playlist operations
-    new_playlist: list = field(default_factory=lambda: ['g', 'n'])
-    delete_playlist: list = field(default_factory=lambda: ['g', 'd'])
-    refresh: list = field(default_factory=lambda: ['g', 'r'])
-    refresh_all: list = field(default_factory=lambda: ['g', 'R'])
+    confirm_delete: bool = True  # dD asks before removing videos; gd always asks
 
 
 @dataclass
 class CacheSettings:
     """Cache-related settings."""
-    enabled: bool = True
-    persistent: bool = True  # Use persistent SQLite cache
-    directory: str = ".cache/yanger"  # Relative to home directory
+    # Empty = ~/.cache/yanger. A relative path is relative to home; `~` is expanded.
+    # $YANGER_CACHE_DIR wins over it (cache.default_cache_dir).
+    directory: str = ""
     ttl_days: int = 7  # Time-to-live in days
-    auto_cleanup: bool = True  # Automatically clean expired entries
-    max_size_mb: int = 100
+    auto_cleanup: bool = True  # Expire old playlists each time a cache is opened
     load_on_startup: bool = True  # Load playlists on startup (from the cache when it has them)
     show_all_virtual_playlists: bool = False  # Show all virtual playlists (not just Watch Later/History)
     auto_fetch_metadata: bool = True  # Auto-fetch metadata for videos without titles
@@ -95,8 +52,6 @@ class TranscriptSettings:
     """Transcript caching settings."""
     enabled: bool = True
     auto_fetch: bool = False  # Auto-fetch on hover vs manual
-    store_in_db: bool = True  # Store in SQLite database
-    store_compressed: bool = True  # Compress transcripts in DB (gzip)
     export_directory: Optional[str] = None  # External folder for transcript files
     export_txt: bool = True  # Export plain text files
     export_json: bool = True  # Export JSON files with timestamps
@@ -119,7 +74,6 @@ class YouTubeSettings:
     # as an explicit override and bypass that single-source resolution.
     client_secrets_file: str = ""
     token_file: str = ""
-    max_results_per_page: int = 50
     quota_warning_threshold: int = 7500  # Show warning at 75%
     quota_critical_threshold: int = 9000  # Show critical at 90%
 
@@ -143,7 +97,6 @@ class MCPSettings:
 class Settings:
     """Main settings container."""
     ui: UISettings = field(default_factory=UISettings)
-    keybindings: KeybindingSettings = field(default_factory=KeybindingSettings)
     cache: CacheSettings = field(default_factory=CacheSettings)
     transcripts: TranscriptSettings = field(default_factory=TranscriptSettings)
     youtube: YouTubeSettings = field(default_factory=YouTubeSettings)
@@ -164,15 +117,6 @@ class Settings:
             for key, value in data['ui'].items():
                 if hasattr(settings.ui, key):
                     setattr(settings.ui, key, value)
-        
-        # Update keybindings
-        if 'keybindings' in data:
-            for key, value in data['keybindings'].items():
-                if hasattr(settings.keybindings, key):
-                    # Ensure keybindings are lists
-                    if isinstance(value, str):
-                        value = [value]
-                    setattr(settings.keybindings, key, value)
         
         # Update cache settings
         if 'cache' in data:
@@ -218,7 +162,7 @@ class Settings:
     def merge(self, other: 'Settings') -> None:
         """Merge another Settings object into this one."""
         # Merge each section
-        for section in ['ui', 'keybindings', 'cache', 'transcripts', 'youtube', 'mcp']:
+        for section in ['ui', 'cache', 'transcripts', 'youtube', 'mcp']:
             self_section = getattr(self, section)
             other_section = getattr(other, section)
 
@@ -233,7 +177,139 @@ class Settings:
             self.commands.update(other.commands)
 
 
-def load_settings(config_dir: Optional[Path] = None) -> Settings:
+# Settings yanger no longer has, because nothing read them (roadmap 1.7). A user
+# config.yaml that still sets one gets one warning, and `:set` refuses them by name.
+REMOVED_KEYS = frozenset({
+    "ui.show_hidden", "ui.preview_lines", "ui.column_ratios", "ui.show_icons",
+    "ui.auto_refresh", "ui.refresh_interval",
+    "cache.enabled", "cache.persistent", "cache.max_size_mb",
+    "transcripts.store_in_db", "transcripts.store_compressed",
+    "youtube.max_results_per_page",
+    "keybindings",  # the whole section: key overrides live in keybindings.yaml
+})
+
+# The cache directory the old default_config.yaml shipped. `yanger proxy set` dumps every
+# field, so it can sit in a user's config.yaml without the user ever choosing it.
+LEGACY_CACHE_DIRECTORY = ".yanger_cache"
+TTL_DAYS_RANGE = (1, 3650)
+QUOTA_THRESHOLD_RANGE = (1, 1_000_000)
+
+_logged: set = set()  # config notes this process has already logged
+
+
+def _log_once(note: str) -> None:
+    """Log a config note once per process: PersistentCache reads the config on every build."""
+    if note not in _logged:
+        _logged.add(note)
+        logger.warning(note)
+
+
+def removed_keys_in(data: Any) -> List[str]:
+    """The REMOVED_KEYS a parsed config file sets, in file order."""
+    if not isinstance(data, dict):
+        return []
+    found = []
+    for section, body in data.items():
+        if section == "keybindings":
+            found.append("keybindings")
+        elif isinstance(body, dict):
+            found += [f"{section}.{key}" for key in body if f"{section}.{key}" in REMOVED_KEYS]
+    return found
+
+
+def _removed_note(path: Path, removed: List[str]) -> str:
+    listing = ", ".join(
+        "keybindings (key overrides live in keybindings.yaml)" if key == "keybindings" else key
+        for key in removed)
+    return f"{path} sets {len(removed)} removed setting(s) that nothing reads: {listing}; delete them"
+
+
+def _in_range(value: Any, bounds: tuple) -> bool:
+    low, high = bounds
+    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+
+# Wired settings whose bad value would break or mislead the code that reads them.
+_CHECKS = (
+    ("ui", "confirm_delete", lambda v: isinstance(v, bool), "true or false"),
+    ("cache", "directory", lambda v: isinstance(v, str), "a path"),
+    ("cache", "auto_cleanup", lambda v: isinstance(v, bool), "true or false"),
+    ("cache", "ttl_days", lambda v: _in_range(v, TTL_DAYS_RANGE),
+     "a whole number of days from %d to %d" % TTL_DAYS_RANGE),
+    ("youtube", "quota_warning_threshold", lambda v: _in_range(v, QUOTA_THRESHOLD_RANGE),
+     "a whole number from %d to %d" % QUOTA_THRESHOLD_RANGE),
+    ("youtube", "quota_critical_threshold", lambda v: _in_range(v, QUOTA_THRESHOLD_RANGE),
+     "a whole number from %d to %d" % QUOTA_THRESHOLD_RANGE),
+)
+
+
+def _check_wired(settings: Settings, source: Path) -> List[str]:
+    """Put each wired value of the wrong type or range back to its default; say which."""
+    notes = []
+    defaults = Settings()
+    for section, name, ok, expected in _CHECKS:
+        owner = getattr(settings, section)
+        value = getattr(owner, name)
+        if not ok(value):
+            default = getattr(getattr(defaults, section), name)
+            setattr(owner, name, default)
+            notes.append(f"{source} {section}.{name} is {value!r}, not {expected}; "
+                         f"using {default!r}")
+    if settings.cache.directory == LEGACY_CACHE_DIRECTORY:
+        settings.cache.directory = ""
+        notes.append(f"{source} cache.directory {LEGACY_CACHE_DIRECTORY!r} is the old shipped "
+                     "default, not a choice; ignoring it and using ~/.cache/yanger "
+                     "(delete the line, or set a real path)")
+    return notes
+
+
+def _settings_from_files(config_dir: Optional[Path] = None) -> Tuple[Settings, List[str]]:
+    """default_config.yaml merged with the user config.yaml, and the notes to report.
+
+    No dotenv, no environment overrides, and no logging: the caller reports the notes, so
+    the many PersistentCache constructions that read this do not repeat them.
+    """
+    if config_dir is None:
+        config_dir = Path.home() / ".config" / "yanger"
+    settings = Settings()
+    notes: List[str] = []
+
+    default_config_path = Path(__file__).parent.parent.parent.parent / "config" / "default_config.yaml"
+    if default_config_path.exists():
+        try:
+            with open(default_config_path) as f:
+                data = yaml.safe_load(f)
+                if data:
+                    settings = Settings.from_dict(data)
+        except Exception as e:
+            notes.append(f"Failed to load default config: {e}")
+
+    user_config_path = config_dir / "config.yaml"
+    if user_config_path.exists():
+        try:
+            with open(user_config_path) as f:
+                data = yaml.safe_load(f)
+            if removed := removed_keys_in(data):
+                notes.append(_removed_note(user_config_path, removed))
+            if data:
+                settings.merge(Settings.from_dict(data))
+        except Exception as e:
+            notes.append(f"Failed to load user config: {e}")
+
+    notes += _check_wired(settings, user_config_path)
+    return settings, notes
+
+
+def configured_cache_settings(config_dir: Optional[Path] = None) -> CacheSettings:
+    """The cache section of the config files, checked; what PersistentCache defaults to."""
+    settings, notes = _settings_from_files(config_dir)
+    for note in notes:
+        _log_once(note)
+    return settings.cache
+
+
+def load_settings(config_dir: Optional[Path] = None,
+                  warnings: Optional[List[str]] = None) -> Settings:
     """Load settings from configuration files.
     
     Loads from multiple sources in order of precedence:
@@ -244,6 +320,8 @@ def load_settings(config_dir: Optional[Path] = None) -> Settings:
     
     Args:
         config_dir: Optional config directory override
+        warnings: When given, receives each config problem (a removed key, a bad value)
+            so a caller with a UI can show it; each is also logged once per process.
         
     Returns:
         Merged Settings object
@@ -255,43 +333,19 @@ def load_settings(config_dir: Optional[Path] = None) -> Settings:
     load_dotenv(Path.home() / ".config" / "yanger" / ".env")
     load_dotenv()
 
-    settings = Settings()
-
-    # Determine config directory
-    if config_dir is None:
-        config_dir = Path.home() / ".config" / "yanger"
-
-    # Load system default config
-    default_config_path = Path(__file__).parent.parent.parent.parent / "config" / "default_config.yaml"
-    if default_config_path.exists():
-        try:
-            with open(default_config_path) as f:
-                data = yaml.safe_load(f)
-                if data:
-                    settings = Settings.from_dict(data)
-        except Exception as e:
-            # Route to stderr via logging: stdout is the MCP JSON-RPC channel.
-            logger.warning(f"Failed to load default config: {e}")
-
-    # Load user config
-    user_config_path = config_dir / "config.yaml"
-    if user_config_path.exists():
-        try:
-            with open(user_config_path) as f:
-                data = yaml.safe_load(f)
-                if data:
-                    user_settings = Settings.from_dict(data)
-                    settings.merge(user_settings)
-        except Exception as e:
-            logger.warning(f"Failed to load user config: {e}")
+    # Route to stderr via logging: stdout is the MCP JSON-RPC channel.
+    settings, notes = _settings_from_files(config_dir)
+    for note in notes:
+        _log_once(note)
+    if warnings is not None:
+        warnings.extend(notes)
 
     # Override with environment variables
     if api_key := os.environ.get('YOUTUBE_API_KEY'):
         settings.youtube.api_key = api_key
 
     # NB: YANGER_CACHE_DIR is honored by cache.default_cache_dir() (the single resolver used by
-    # PersistentCache + `reset`), not here — it used to be assigned to settings.cache.directory,
-    # which nothing ever read, so the env var was silently dead.
+    # PersistentCache + `reset`), ahead of cache.directory; it is not copied into settings.
 
     if transcript_cmd := os.environ.get('YANGER_TRANSCRIPT_COMMAND'):
         settings.transcripts.transcript_command = transcript_cmd
@@ -325,7 +379,6 @@ def save_settings(settings: Settings, config_dir: Optional[Path] = None) -> None
 
     data = {
         'ui': vars(settings.ui),
-        'keybindings': vars(settings.keybindings),
         'cache': vars(settings.cache),
         'transcripts': transcript_data,
         'youtube': vars(settings.youtube),

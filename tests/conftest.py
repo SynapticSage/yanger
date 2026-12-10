@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from yanger.models import Video, Playlist, PrivacyStatus
 from yanger.cache import PersistentCache
-from yanger.config.settings import Settings, TranscriptSettings
+from yanger.config.settings import CacheSettings, Settings, TranscriptSettings
 
 
 @pytest.fixture
@@ -171,8 +171,6 @@ def transcript_settings():
     return TranscriptSettings(
         enabled=True,
         auto_fetch=False,
-        store_in_db=True,
-        store_compressed=True,
         export_directory=None,
         export_txt=True,
         export_json=True,
@@ -224,6 +222,15 @@ def fake_api_client():
     """Shared faithful YouTubeAPIClient double (see tests/fakes.py)."""
     from fakes import FakeYouTubeAPIClient
     return FakeYouTubeAPIClient()
+
+
+@pytest.fixture(autouse=True)
+def hermetic_cache_config(monkeypatch):
+    """A bare PersistentCache() takes ttl_days / auto_cleanup / directory from config.yaml
+    (roadmap 1.7). Pin them to the built-in defaults so no test reads the developer's own
+    ~/.config/yanger/config.yaml; tests/test_dead_config.py restores the real resolver."""
+    monkeypatch.setattr("yanger.config.settings.configured_cache_settings",
+                        lambda config_dir=None: CacheSettings())
 
 
 @pytest.fixture(autouse=True)

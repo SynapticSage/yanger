@@ -34,14 +34,17 @@ class CacheEntry:
 def default_cache_dir() -> Path:
     """Canonical cache directory, resolved at call time.
 
-    Honors ``$YANGER_CACHE_DIR`` (expanded) when set, else ``~/.cache/yanger``. Single source
-    of truth shared by ``PersistentCache`` and ``yanger reset`` so the reset command can never
-    target a stale path, AND so the advertised ``YANGER_CACHE_DIR`` env var actually takes effect
-    (it was previously assigned to a dead ``settings.cache.directory`` and silently ignored).
+    ``$YANGER_CACHE_DIR`` (expanded) when set, else config.yaml's ``cache.directory``
+    (relative to home, ``~`` expanded), else ``~/.cache/yanger``. Single source of truth
+    shared by ``PersistentCache``, ``yanger reset`` and the TUI/MCP/CLI, so they never split.
     """
     env_dir = os.environ.get("YANGER_CACHE_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
+    from .config.settings import configured_cache_settings  # lazy: settings is config I/O
+    configured = configured_cache_settings().directory
+    if configured:
+        return Path.home() / Path(configured).expanduser()  # an absolute path stays absolute
     return Path.home() / ".cache" / "yanger"
 
 
@@ -168,15 +171,21 @@ class PersistentCache:
     SCHEMA_VERSION = len(_MIGRATIONS)
 
     def __init__(self, cache_dir: Optional[Path] = None, 
-                 ttl_days: int = 7,
-                 auto_cleanup: bool = True):
+                 ttl_days: Optional[int] = None,
+                 auto_cleanup: Optional[bool] = None):
         """Initialize persistent cache.
         
         Args:
-            cache_dir: Directory for cache database (default: ~/.cache/yanger)
-            ttl_days: Time-to-live in days (default: 7)
-            auto_cleanup: Automatically clean expired entries (default: True)
+            cache_dir: Directory for cache database (default: default_cache_dir())
+            ttl_days: Time-to-live in days (default: config cache.ttl_days, 7)
+            auto_cleanup: Automatically clean expired entries (default: config
+                cache.auto_cleanup, True). An explicit argument beats the config.
         """
+        if ttl_days is None or auto_cleanup is None:
+            from .config.settings import configured_cache_settings
+            configured = configured_cache_settings()
+            ttl_days = configured.ttl_days if ttl_days is None else ttl_days
+            auto_cleanup = configured.auto_cleanup if auto_cleanup is None else auto_cleanup
         self.ttl_days = ttl_days
         self.auto_cleanup = auto_cleanup
         
