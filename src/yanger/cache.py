@@ -1738,7 +1738,10 @@ class PersistentCache:
 
         Per manifest row: the file must exist ('missing_file'), match the row's sha256
         ('hash_mismatch') and be UTF-8 ('bad_encoding'). An existing SUCCESS row with the
-        same JSON, language, auto_generated, fetched_at, source and text is 'unchanged'. A
+        same JSON, language, auto_generated, fetched_at and text is 'unchanged' when the
+        row's source is null (not recorded: it never erases a recorded one, even with
+        overwrite) or equal; a recorded source that differs from the cache's, null included,
+        makes it a 'conflict' (overwrite writes it). A
         differing SUCCESS or a NOT_AVAILABLE row is a 'conflict' and stays untouched unless
         overwrite ('overwritten'); no row, or a transient one should_refetch() would
         replace (ERROR / IP_BLOCKED), is 'imported'. The row and its full-text index are written in
@@ -1813,10 +1816,11 @@ class PersistentCache:
                     "WHERE video_id = ?", (vid,)).fetchone()
                 old_text = (None if old is None or old[5] is None
                             else TranscriptFetcher.decompress_transcript(old[5]))
+                # A null source ("not recorded") never contradicts a recorded one.
                 if old is not None and old[0] == 'SUCCESS' \
-                        and (old[1], old[2], bool(old[3]), old[4], old_text, old[6]) \
-                        == (transcript_json, language, auto_generated, fetched_at, plain,
-                            source):
+                        and (old[1], old[2], bool(old[3]), old[4], old_text) \
+                        == (transcript_json, language, auto_generated, fetched_at, plain) \
+                        and source in (None, old[6]):
                     conn.rollback()
                     counts['unchanged'] += 1
                     continue

@@ -23,7 +23,6 @@ from yanger.core import transcript_fetcher as tf
 from yanger.core.transcript_fetcher import (
     TranscriptData, TranscriptFetcher, TranscriptSegment, fetch_and_cache_transcript,
 )
-from yanger.table_views import drop_views
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts" / "daily-transcripts"
 VID_API, VID_YT, VID_OLD, VID_OLD2, VID_NA = (
@@ -126,22 +125,26 @@ def test_fetch_and_cache_records_source_and_manifest_writes_it(cache):
                                "WHERE video_id = ?", (VID_NA,)) == [("NOT_AVAILABLE", None)]
 
 
-def test_v4_db_migrates_in_place_old_rows_stay_null(tmp_path, cache):
-    _store(cache, VID_OLD, "api")
-    # Roll the db back to v4: no source column, as a db written before this unit.
-    with sqlite3.connect(cache.db_path) as conn:
-        drop_views(conn)
-        conn.execute("ALTER TABLE video_transcripts DROP COLUMN source")
-        conn.execute("PRAGMA user_version = 4")
-        conn.execute(
-            "INSERT INTO video_transcripts (video_id, transcript_text, transcript_json, "
-            "language, fetched_at, auto_generated, fetch_status) "
-            "VALUES (?, NULL, ?, 'de', '2025-05-05T05:05:05', 0, 'SUCCESS')",
-            (VID_OLD2, TranscriptFetcher.format_as_json(_data(VID_OLD2))))
+def test_v4_db_migrates_in_place_old_rows_stay_null(tmp_path, monkeypatch):
+    # Build the db the previous code built: the base schema plus migrations 1-4 only.
+    with monkeypatch.context() as m:
+        m.setattr(cache_mod, "_MIGRATIONS", cache_mod._MIGRATIONS[:4])
+        m.setattr(PersistentCache, "SCHEMA_VERSION", 4)
+        v4 = PersistentCache(cache_dir=tmp_path / "src", auto_cleanup=False)
+    assert _sql(v4.db_path, "PRAGMA user_version") == [(4,)]
+    assert "source" not in {r[1] for r in
+                            _sql(v4.db_path, "PRAGMA table_info(video_transcripts)")}
+    with sqlite3.connect(v4.db_path) as conn:   # rows as the v4 code wrote them
+        for vid, lang in ((VID_OLD, "en"), (VID_OLD2, "de")):
+            conn.execute(
+                "INSERT INTO video_transcripts (video_id, transcript_text, transcript_json, "
+                "language, fetched_at, auto_generated, fetch_status) "
+                "VALUES (?, NULL, ?, ?, '2025-05-05T05:05:05', 0, 'SUCCESS')",
+                (vid, TranscriptFetcher.format_as_json(_data(vid)), lang))
         conn.commit()
-    old_cols = _sql(cache.db_path, "SELECT video_id, transcript_json, language, fetched_at, "
-                                   "auto_generated, fetch_status FROM video_transcripts "
-                                   "ORDER BY video_id")
+    old_cols = _sql(v4.db_path, "SELECT video_id, transcript_json, language, fetched_at, "
+                                "auto_generated, fetch_status FROM video_transcripts "
+                                "ORDER BY video_id")
 
     reopened = PersistentCache(cache_dir=tmp_path / "src", auto_cleanup=False)
 
@@ -224,6 +227,27 @@ def test_import_differing_source_is_conflict(cache, tmp_path):
     assert replaced.exit_code == 0, replaced.output
     assert "overwritten 1" in replaced.output
     assert _sources(target) == {VID_API: "api"}
+
+
+def test_import_null_source_does_not_conflict_with_recorded(cache, tmp_path):
+    # A manifest row with source null ("not recorded") does not contradict a cache that
+    # knows the source: it is unchanged, and --overwrite must not erase the recorded one.
+    _store(cache, VID_API, "api")
+    data_dir = tmp_path / "data"
+    assert _export(cache, data_dir) == 0
+    target_dir = tmp_path / "target"
+    assert _import(target_dir, data_dir).exit_code == 0
+    manifest = data_dir / "manifest.jsonl"
+    row = json.loads(manifest.read_text(encoding="utf-8"))
+    manifest.write_text(json.dumps(dict(row, source=None)) + "\n", encoding="utf-8")
+    target = PersistentCache(cache_dir=target_dir, auto_cleanup=False)
+
+    for args in ((), ("--overwrite",)):
+        result = _import(target_dir, data_dir, *args)
+
+        assert result.exit_code == 0, result.output
+        assert "unchanged 1" in result.output, result.output
+        assert _sources(target) == {VID_API: "api"}
 
 
 # ----- export_new says how many rows have no recorded source -------------------------

@@ -69,7 +69,7 @@ def cache(tmp_path):
 
 # ----- 1. migration and backfill -----------------------------------------------------
 
-def test_fresh_cache_has_fts_tables_at_v4(tmp_path, cache):
+def test_fresh_cache_has_fts_tables_at_latest(tmp_path, cache):
     assert {"transcript_fts", "transcript_fts_state"} <= _tables(cache.db_path)
     assert _user_version(cache.db_path) == PersistentCache.SCHEMA_VERSION
     PersistentCache(cache_dir=tmp_path, auto_cleanup=False)  # re-open is a no-op
