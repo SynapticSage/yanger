@@ -5,7 +5,6 @@ Provides persistent caching of playlist and video data using SQLite.
 # Modified: 2025-08-08
 
 import hashlib
-import os
 import re
 import sqlite3
 import json
@@ -32,20 +31,14 @@ class CacheEntry:
 
 
 def default_cache_dir() -> Path:
-    """Canonical cache directory, resolved at call time.
+    """Canonical cache directory, resolved at call time by config.paths.cache_dir().
 
-    ``$YANGER_CACHE_DIR`` (expanded) when set, else config.yaml's ``cache.directory``
-    (relative to home, ``~`` expanded), else ``~/.cache/yanger``. Single source of truth
-    shared by ``PersistentCache``, ``yanger reset`` and the TUI/MCP/CLI, so they never split.
+    ``$YANGER_CACHE_DIR``, else config.yaml's ``cache.directory``, else the XDG cache root
+    ($XDG_CACHE_HOME/yanger or ~/.cache/yanger). Shared by ``PersistentCache``, ``yanger
+    reset`` and the TUI/MCP/CLI, so they never split.
     """
-    env_dir = os.environ.get("YANGER_CACHE_DIR")
-    if env_dir:
-        return Path(env_dir).expanduser()
-    from .config.settings import configured_cache_settings  # lazy: settings is config I/O
-    configured = configured_cache_settings().directory
-    if configured:
-        return Path.home() / Path(configured).expanduser()  # an absolute path stays absolute
-    return Path.home() / ".cache" / "yanger"
+    from .config import paths
+    return paths.cache_dir()
 
 
 # --- Schema migrations -------------------------------------------------------------

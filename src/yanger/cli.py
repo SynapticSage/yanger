@@ -26,6 +26,7 @@ from . import __version__
 from .auth import YouTubeAuth, resolve_token_file, config_dir
 from .api_client import YouTubeAPIClient
 from .cache import PersistentCache, default_cache_dir
+from .config import paths
 from .takeout import TakeoutParser
 from .export import PlaylistExporter
 from . import table_views as tv
@@ -118,10 +119,12 @@ def run(ctx: click.Context, no_cache: bool, log: Optional[str], log_level: str):
 @cli.command()
 @click.option('--client-secrets', type=click.Path(),
               default=None,
-              help='Path to OAuth2 client secrets file (default: ~/.config/yanger/client_secret.json)')
+              help='Path to OAuth2 client secrets file (default: client_secret.json in '
+                   '~/.config/yanger, or $XDG_CONFIG_HOME/yanger if set)')
 @click.option('--token-file', type=click.Path(),
               default=None,
-              help='Path to store authentication token (default: ~/.config/yanger/token.json)')
+              help='Path to store authentication token (default: token.json in '
+                   '~/.config/yanger, or $XDG_CONFIG_HOME/yanger if set)')
 def auth(client_secrets: str, token_file: str):
     """Setup or test YouTube API authentication."""
     console.print("[yellow]YouTube API Authentication Setup[/yellow]\n")
@@ -178,10 +181,11 @@ def auth(client_secrets: str, token_file: str):
 def reset(reset_token: bool, reset_cache: bool, reset_config: bool, yes: bool):
     """Reset various application data.
 
-    Targets the REAL paths yanger uses: the token via the shared resolver, the cache
-    directory default_cache_dir() resolves ($YANGER_CACHE_DIR, else config.yaml's
-    cache.directory, else ~/.cache/yanger), and the user config at
-    ~/.config/yanger/config.yaml. Each destructive action prompts for confirmation
+    Targets the REAL paths yanger uses, all resolved by config.paths: the token via the
+    shared resolver, the cache directory default_cache_dir() resolves ($YANGER_CACHE_DIR,
+    else config.yaml's cache.directory, else $XDG_CACHE_HOME/yanger or ~/.cache/yanger), and
+    config.yaml in the config folder ($XDG_CONFIG_HOME/yanger or ~/.config/yanger). A legacy
+    folder still in use is logged as a note. Each destructive action prompts for confirmation
     unless --yes is given. The cache reset deletes only cache.db and its -wal/-shm/-journal
     files, never the folder's other contents, since cache.directory can name a shared folder.
     """
@@ -225,7 +229,7 @@ def reset(reset_token: bool, reset_cache: bool, reset_config: bool, yes: bool):
                 console.print(f"[green]✓[/green] Cleared cache directory ({escape(str(cache_dir))})")
 
     if reset_config:
-        # The real user config is ~/.config/yanger/config.yaml (settings.py), not the
+        # The real user config is config.yaml in paths.config_dir() (settings.py), not the
         # repo-relative config/*.yaml the old code targeted.
         config_file = config_dir() / "config.yaml"
         if config_file.exists():
@@ -669,13 +673,24 @@ def _home_downloads_export_zips() -> List[Path]:
     return _export_parts(max(zips, key=lambda p: p.stat().st_mtime))
 
 
+def _sync_dirs(profile_dir: Optional[str], download_dir: Optional[str]):
+    """sync's Chrome profile and download folders: the options, else under the state dir."""
+    if profile_dir and download_dir:
+        return Path(profile_dir), Path(download_dir)
+    state = paths.state_dir()
+    return (Path(profile_dir) if profile_dir else state / "chrome-profile",
+            Path(download_dir) if download_dir else state / "takeout-downloads")
+
+
 @cli.command()
 @click.option('--debug-port', default=9222, show_default=True,
               help='Chrome remote-debugging port to attach to.')
 @click.option('--profile-dir', type=click.Path(), default=None,
-              help='Dedicated Chrome profile (default: ~/.yanger/chrome-profile).')
+              help='Dedicated Chrome profile (default: chrome-profile in the state folder, '
+                   '$XDG_STATE_HOME/yanger or ~/.local/state/yanger, or ~/.yanger if '
+                   'it already holds yanger\'s files).')
 @click.option('--download-dir', type=click.Path(), default=None,
-              help='Where Takeout zips land (default: ~/.yanger/takeout-downloads).')
+              help='Where Takeout zips land (default: takeout-downloads in the state folder).')
 @click.option('--start-chrome/--no-start-chrome', default=True,
               help='Launch Chrome with the debug port if not already running.')
 @click.option('--wait-minutes', default=120, show_default=True,
@@ -705,8 +720,7 @@ def sync(ctx, debug_port, profile_dir, download_dir, start_chrome,
     if verbose:
         setup_logging(verbose=True)
 
-    profile = Path(profile_dir) if profile_dir else Path.home() / ".yanger" / "chrome-profile"
-    downloads = Path(download_dir) if download_dir else Path.home() / ".yanger" / "takeout-downloads"
+    profile, downloads = _sync_dirs(profile_dir, download_dir)
     downloads.mkdir(parents=True, exist_ok=True)
 
     console.print("[bold cyan]YouTube Data Sync[/bold cyan]")
@@ -1461,6 +1475,11 @@ def mcp(verbose):
             }
         }
     """
+    # The cli group logs through the stdout console, and stdout is the JSON-RPC channel
+    # here: a config or path note there would corrupt it. Send log lines to stderr.
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, RichHandler):
+            handler.console = Console(stderr=True)
     try:
         from .mcp_server import main as mcp_main, MCP_AVAILABLE
 

@@ -485,8 +485,9 @@ yanger sync --merge                # merge into existing cache instead of replac
 yanger sync --resume               # import the finished export; never re-submits
 ```
 
-Defaults: Chrome profile at `~/.yanger/chrome-profile`, downloads at
-`~/.yanger/takeout-downloads` (override with `--profile-dir` / `--download-dir`). If the
+Defaults: `chrome-profile` and `takeout-downloads` in the state folder,
+`$XDG_STATE_HOME/yanger` or `~/.local/state/yanger`, or `~/.yanger` if it already holds them
+(override with `--profile-dir` / `--download-dir`). yanger never moves that folder. If the
 export email/zip is slow, finish later with `yanger sync --resume`: it imports a zip already
 in the download dir (after asking) or waits for one without re-submitting.
 

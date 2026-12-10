@@ -5,11 +5,12 @@ ui:
   colorscheme: default
   confirm_delete: true # dD asks before removing videos (u undoes it); gd always asks
 
-# Key overrides live in ~/.config/yanger/keybindings.yaml (see config/keybindings.yaml).
+# Key overrides live in keybindings.yaml in the config folder, $XDG_CONFIG_HOME/yanger or
+# ~/.config/yanger (see config/keybindings.yaml).
 
 cache:
-  # Where the cache lives. Empty = ~/.cache/yanger. A relative path is relative to your
-  # home directory. $YANGER_CACHE_DIR wins over this. Used by the TUI, MCP, CLI and reset.
+  # Where the cache lives. Empty = $XDG_CACHE_HOME/yanger, else ~/.cache/yanger. A relative
+  # path is relative to your home directory. $YANGER_CACHE_DIR wins over this. Used by the TUI, MCP, CLI and reset.
   # directory: ""
   ttl_days: 7 # playlists cached longer ago than this are refetched
   auto_cleanup: true # drop expired playlists each time the cache is opened
@@ -35,7 +36,8 @@ transcripts:
   fetch_gap_max_seconds: 40
 
 youtube:
-  # Leave empty to auto-resolve to ~/.config/yanger/{client_secret,token}.json
+  # Leave empty to auto-resolve to {client_secret,token}.json in the config folder
+  # ($XDG_CONFIG_HOME/yanger, else ~/.config/yanger)
   # (with legacy ./config fallbacks). Set an absolute path to override.
   client_secrets_file: ""
   token_file: ""

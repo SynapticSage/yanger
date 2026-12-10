@@ -11,6 +11,8 @@ from typing import Dict, Any, List, Optional, Tuple
 import yaml
 from dataclasses import dataclass, field
 
+from . import paths
+
 logger = logging.getLogger(__name__)
 
 
@@ -274,7 +276,7 @@ def _check_wired(settings: Settings, source) -> List[str]:
     if settings.cache.directory == LEGACY_CACHE_DIRECTORY:
         settings.cache.directory = ""
         notes.append(f"{source('cache', 'directory')} cache.directory "
-                     f"{LEGACY_CACHE_DIRECTORY!r} is the old shipped default, not a choice; ignoring it and using ~/.cache/yanger "
+                     f"{LEGACY_CACHE_DIRECTORY!r} is the old shipped default, not a choice; ignoring it and using the default cache folder "
                      "(delete the line, or set a real path)")
     return notes
 
@@ -286,7 +288,7 @@ def _settings_from_files(config_dir: Optional[Path] = None) -> Tuple[Settings, L
     the many PersistentCache constructions that read this do not repeat them.
     """
     if config_dir is None:
-        config_dir = Path.home() / ".config" / "yanger"
+        config_dir = paths.config_dir()
     settings = Settings()
     notes: List[str] = []
     user_data: Any = None
@@ -351,7 +353,7 @@ def load_settings(config_dir: Optional[Path] = None,
     # see them. User config .env wins over a project-local .env; neither overrides
     # variables already exported in the shell (load_dotenv default).
     from dotenv import load_dotenv
-    load_dotenv(Path.home() / ".config" / "yanger" / ".env")
+    load_dotenv(paths.config_dir() / ".env")
     load_dotenv()
 
     # Route to stderr via logging: stdout is the MCP JSON-RPC channel.
@@ -360,6 +362,7 @@ def load_settings(config_dir: Optional[Path] = None,
         _log_once(note)
     if warnings is not None:
         warnings.extend(notes)
+        warnings.extend(paths.notes())   # a legacy config or cache folder in use (roadmap 3.3)
 
     # Override with environment variables
     if api_key := os.environ.get('YOUTUBE_API_KEY'):
@@ -387,7 +390,7 @@ def save_settings(settings: Settings, config_dir: Optional[Path] = None) -> None
         config_dir: Optional config directory override
     """
     if config_dir is None:
-        config_dir = Path.home() / ".config" / "yanger"
+        config_dir = paths.config_dir()
     
     # Ensure directory exists
     config_dir.mkdir(parents=True, exist_ok=True)
@@ -431,7 +434,7 @@ def save_user_setting(key: str, value: Any, config_dir: Optional[Path] = None) -
     Raises (and leaves the file untouched) when the existing config cannot be parsed.
     """
     if config_dir is None:
-        config_dir = Path.home() / ".config" / "yanger"
+        config_dir = paths.config_dir()
     config_dir.mkdir(parents=True, exist_ok=True)
     config_path = config_dir / "config.yaml"
 

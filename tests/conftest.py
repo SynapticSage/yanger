@@ -245,3 +245,12 @@ def paused(monkeypatch):
 
     monkeypatch.setattr("yanger.app._pace_sleep", _async_pause, raising=False)
     return record
+
+
+@pytest.fixture(autouse=True)
+def hermetic_xdg(monkeypatch):
+    """No test sees the developer's XDG_*_HOME, and config.paths' once-per-process legacy
+    notes start empty in every test (roadmap 3.3)."""
+    for var in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr("yanger.config.paths._notes", [])

@@ -35,7 +35,7 @@ from .ui.confirmation_modal import ConfirmationModal, ConfirmationResult
 from .ui.bulkedit_preview import BulkEditPreview, BulkEditConfirmed, BulkEditCancelled
 from .cache import PersistentCache
 from .keybindings import registry, KeySequenceMatcher, MatchResult, load_keybinding_overrides
-from .config import settable
+from .config import paths, settable
 from .config.settings import load_settings, save_user_setting
 from .core.transcript_command import (
     build_command,
@@ -176,7 +176,7 @@ class YouTubeRangerApp(App):
         """
         super().__init__()
         
-        self.config_dir = config_dir or Path.home() / ".config" / "yanger"
+        self.config_dir = config_dir or paths.config_dir()
         self.use_cache = use_cache
         
         # Initialize command logger if a real log-file path was specified. The isinstance guard
