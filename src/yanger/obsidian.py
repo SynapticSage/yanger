@@ -6,7 +6,10 @@ paragraphs that each start with a timestamp link to that moment of the video.
 
 yanger_video_id marks a note as yanger's. A re-run finds every note in the folder by that
 key, even one the user renamed, and rewrites it in place only when its content changed.
-Notes are regenerated whole: text the user types inside one is overwritten.
+Each note ends with a `## Notes` heading (roadmap 4.17): everything below it is the
+person's and is carried over unchanged; everything above it is regenerated. A note with
+no such heading (written before 4.17) is upgraded only when nothing follows its
+transcript; otherwise it is left alone and counted as no_notes_heading.
 
 Reads the cache only (no network): titles, channels and watch times through
 transcript_manifest_rows() (roadmap 4.10's "most stable source first" rule, watch times
@@ -49,7 +52,14 @@ _MARKDOWN_SPECIAL = re.compile(r'([\\#\[\]<%=$*_`~])')
 COUNT_KEYS = ('written_new', 'updated', 'unchanged', 'skipped_bad_json', 'skipped_no_json',
               'skipped_changed', 'no_segments', 'no_watched_at', 'no_title', 'no_channel',
               'no_duration', 'kept_from_note', 'refused', 'write_errors', 'unparsed_notes',
-              'duplicate_notes')
+              'duplicate_notes', 'no_notes_heading')
+
+NOTES_HEADING = '## Notes'
+# The first such line starts the person's section. Generated text never holds one: _md()
+# escapes '#', and yaml quotes a title of '## Notes'.
+_NOTES_LINE = re.compile(r'^## Notes[ \t]*$', re.M)
+_TRANSCRIPT_LINE = re.compile(r'^## Transcript$', re.M)
+_PARAGRAPH_LINE = re.compile(r'\[\d+(?::\d\d)+\]\(https://youtu\.be/')
 
 
 def paragraphs(segments: List[Tuple[float, str]]) -> List[Tuple[float, str]]:
@@ -109,8 +119,9 @@ def _md(text: str) -> str:
 
 def render_note(video_id: str, title: str, channel: Optional[str], watched_at: List[str],
                 duration: Optional[str], language: Optional[str], playlists: List[str],
-                paras: List[Tuple[float, str]]) -> str:
-    """The full text of one note."""
+                paras: List[Tuple[float, str]], own: str = '') -> str:
+    """The full text of one note: the generated part, then the `## Notes` heading and own
+    (the person's section, carried over verbatim)."""
     frontmatter = yaml.safe_dump({
         'yanger_video_id': video_id,
         'title': title,
@@ -129,7 +140,22 @@ def render_note(video_id: str, title: str, channel: Optional[str], watched_at: L
     for start, text in paras:
         lines += [f"[{_timestamp(start)}](https://youtu.be/{video_id}?t={int(start)}) "
                   f"{_md(text)}", '']
-    return '\n'.join(lines)
+    lines += [NOTES_HEADING, '']
+    return '\n'.join(lines) + own
+
+
+def own_section(text: str) -> Optional[str]:
+    """Everything after the first `## Notes` line, or None when the note has none."""
+    m = _NOTES_LINE.search(text)
+    return None if m is None else text[m.end() + 1:]
+
+
+def _only_transcript_follows(text: str) -> bool:
+    """True when a note without `## Notes` ends with its `## Transcript` heading and
+    generated paragraphs only, so rewriting it loses nothing the person typed."""
+    m = _TRANSCRIPT_LINE.search(text)
+    return m is not None and all(
+        not line or _PARAGRAPH_LINE.match(line) for line in text[m.end():].split('\n'))
 
 
 def _read_frontmatter(path: Path) -> Tuple[bool, Optional[dict]]:
@@ -252,7 +278,9 @@ def export_obsidian(cache, folder: Path) -> Dict[str, int]:
     Returns counts: written_new / updated / unchanged notes; skipped_bad_json,
     skipped_no_json, no_segments (no note written); no_watched_at, no_title, no_channel,
     no_duration (note written without that field); refused (a path outside folder, or
-    both candidate names taken), write_errors (OSError writing a note); unparsed_notes and
+    both candidate names taken), write_errors (OSError reading or writing a note);
+    no_notes_heading (a note without `## Notes` that has text after its transcript, left
+    alone so that text is not lost); unparsed_notes and
     duplicate_notes found in the folder; transcripts (rows considered) and
     watch_events_total. Raises OSError when folder cannot be created or listed.
     """
@@ -296,8 +324,6 @@ def export_obsidian(cache, folder: Path) -> Dict[str, int]:
             counts['kept_from_note'] += kept
         if duration is None:
             counts['no_duration'] += 1
-        content = render_note(video_id, title, row['channel'], row['watched_at'], duration,
-                              row['language'], video_playlists, paras)
 
         path = owned.get(video_id)
         is_new = path is None
@@ -318,10 +344,31 @@ def export_obsidian(cache, folder: Path) -> Dict[str, int]:
             logger.error(f"Obsidian export: refusing to write {path} outside {folder}")
             continue
 
+        own = ''
+        if not is_new:
+            try:
+                old = path.read_text(encoding='utf-8')
+            except (OSError, UnicodeDecodeError) as e:
+                counts['write_errors'] += 1
+                logger.error(f"Obsidian export: cannot read {path}; not rewritten so its "
+                             f"Notes section is kept: {e}")
+                continue
+            own = own_section(old)
+            if own is None:
+                if not _only_transcript_follows(old):
+                    counts['no_notes_heading'] += 1
+                    logger.error(f"Obsidian export: {path} has text after its transcript "
+                                 f"but no '{NOTES_HEADING}' heading; not rewritten. Put "
+                                 f"'{NOTES_HEADING}' above your text to keep it.")
+                    continue
+                own = ''   # a note from before 4.17: it gains the heading
+        content = render_note(video_id, title, row['channel'], row['watched_at'], duration,
+                              row['language'], video_playlists, paras, own)
+
         if is_new and not folder.is_dir():
             folder.mkdir(parents=True)   # OSError propagates: no note could be written
         try:
-            if not is_new and path.read_text(encoding='utf-8') == content:
+            if not is_new and old == content:
                 counts['unchanged'] += 1
                 continue
             with open(path, 'w', encoding='utf-8', newline='\n') as f:
