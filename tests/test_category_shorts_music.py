@@ -144,6 +144,24 @@ def test_api_client_maps_category_id():
     assert got == {"vidMUSIC001": "10", "vidNOCAT001": None}
 
 
+def test_api_client_raises_on_api_error():
+    # An API error must not look like a batch YouTube answered with no items: fetch-metadata
+    # marks ids missing from an answered batch as having no category, so [] must mean that.
+    from googleapiclient.errors import HttpError
+    from yanger.api_client import YouTubeAPIClient
+
+    class _Resp(dict):
+        status = 500
+        reason = "backendError"
+
+    auth = MagicMock()
+    client = YouTubeAPIClient(auth=auth)
+    auth.get_youtube_service.return_value.videos.return_value.list.return_value \
+        .execute.side_effect = HttpError(resp=_Resp(), content=b'{"error": "backend"}')
+    with pytest.raises(HttpError):
+        client.get_videos_by_ids(["vidERROR001"])
+
+
 # ----- Takeout: the YouTube Music marker ----------------------------------------------
 
 def test_takeout_html_marks_youtube_music():
@@ -242,16 +260,18 @@ def test_cli_fetch_metadata_caches_category_and_marks_missing(tmp_path, monkeypa
     rows = dict(_sql(cache.db_path, "SELECT video_id, category_id FROM virtual_videos"))
     assert rows == {"vidMUSIC001": "10", "vidGONE0001": ""}
     assert "Failed/not found: 1" in result.output
+    assert "Marked 1 videos as having no YouTube category" in result.output
 
 
-def test_cli_fetch_metadata_empty_batch_marks_nothing(tmp_path, monkeypatch):
-    # get_videos_by_ids logs an API error and returns [] for the batch: that is a failure
-    # to ask, not YouTube saying the videos have no category.
+def test_cli_fetch_metadata_answered_empty_batch_marks_all(tmp_path, monkeypatch):
+    # A batch YouTube answered with no items (every id deleted or private) is marked, so it
+    # is not re-requested, at 1 quota unit, by every run.
     from yanger import api_client as api_mod, auth as auth_mod
     from yanger.cli import cli
     monkeypatch.setenv("YANGER_CACHE_DIR", str(tmp_path / "cache"))
     cache = PersistentCache()
-    cache.import_virtual_playlist("P", [{"video_id": "vidERROR001"}])
+    cache.import_virtual_playlist("P", [{"video_id": "vidGONE0001"},
+                                        {"video_id": "vidGONE0002"}])
     monkeypatch.setattr(auth_mod, "YouTubeAuth", MagicMock())
     client = MagicMock()
     client.get_videos_by_ids.return_value = []
@@ -260,7 +280,36 @@ def test_cli_fetch_metadata_empty_batch_marks_nothing(tmp_path, monkeypatch):
 
     result = CliRunner().invoke(cli, ["fetch-metadata"], input="y\n")
     assert result.exit_code == 0, result.output
+    assert "Failed/not found: 2" in result.output
+    assert "Marked 2 videos as having no YouTube category" in result.output
+    assert _sql(cache.db_path, "SELECT DISTINCT category_id FROM virtual_videos") == [("",)]
+
+
+def test_cli_fetch_metadata_api_error_marks_nothing(tmp_path, monkeypatch):
+    # get_videos_by_ids raises on an API error: that is a failure to ask, not YouTube saying
+    # the videos have no category.
+    from googleapiclient.errors import HttpError
+    from yanger import api_client as api_mod, auth as auth_mod
+    from yanger.cli import cli
+
+    class _Resp(dict):
+        status = 500
+        reason = "backendError"
+
+    monkeypatch.setenv("YANGER_CACHE_DIR", str(tmp_path / "cache"))
+    cache = PersistentCache()
+    cache.import_virtual_playlist("P", [{"video_id": "vidERROR001"}])
+    monkeypatch.setattr(auth_mod, "YouTubeAuth", MagicMock())
+    client = MagicMock()
+    client.get_videos_by_ids.side_effect = HttpError(resp=_Resp(), content=b"{}")
+    client.get_quota_remaining.return_value = 9999
+    monkeypatch.setattr(api_mod, "YouTubeAPIClient", MagicMock(return_value=client))
+
+    result = CliRunner().invoke(cli, ["fetch-metadata"], input="y\n")
+    assert result.exit_code == 0, result.output
+    assert "Error fetching batch" in result.output
     assert "Failed/not found: 1" in result.output
+    assert "Marked" not in result.output
     assert _sql(cache.db_path, "SELECT category_id FROM virtual_videos") == [(None,)]
     assert cache.get_virtual_videos_without_metadata() == ["vidERROR001"]
 
@@ -380,8 +429,28 @@ async def test_real_playlist_category_unknown_is_not_sent_to_fetch_metadata(tmp_
     q = res["queue"]
     assert q["unknown"] == {"channel": 0, "category": 1}
     [warning] = [w for w in q["warnings"] if "no cached YouTube category" in w]
-    assert "1 are not in watch history or an imported playlist" in warning
+    assert "1 are in no imported playlist" in warning
     assert "fetch-metadata" not in warning
+
+
+@pytest.mark.asyncio
+async def test_watched_video_outside_every_playlist_is_not_called_unwatched(tmp_path):
+    """watch_events has no foreign key to virtual_videos: a watched video whose History
+    playlist was removed has watches but no cached-category row. The warning must not say
+    it is not in watch history."""
+    from yanger.models import Video
+    srv, _ = make_server(tmp_path, [("w", "Watched", "C")],
+                         watches=[_event(vid("orphan"))])
+    items = [Video(id=vid("orphan"), playlist_item_id="pi1", title="Orphan",
+                   channel_title="Some Channel", playlist_id="PLreal")]
+    srv.api_client.get_playlist_items.side_effect = None
+    srv.api_client.get_playlist_items.return_value = items
+    srv.cache.get_videos = MagicMock(return_value=None)
+    res = await fetch(srv, "PLreal", filter=["skip_music"])
+    assert fetched(res) == ids("orphan")
+    [warning] = [w for w in res["queue"]["warnings"] if "no cached YouTube category" in w]
+    assert "not in watch history" not in warning
+    assert "1 are in no imported playlist" in warning
 
 
 @pytest.mark.asyncio

@@ -1215,8 +1215,9 @@ def fetch_metadata(playlist, batch_size, limit, since, days_ago, dry_run, verbos
 
         # Fetch metadata with progress bar
         updated_count = 0
+        marked_count = 0   # rows set to category '' (fetched, YouTube has none)
         failed_ids = []
-        
+
         with Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
@@ -1247,11 +1248,9 @@ def fetch_metadata(playlist, batch_size, limit, since, days_ago, dry_run, verbos
                         failed_ids.append(vid)
                         if verbose:
                             console.print(f"  ✗ {vid} - Video not found or private")
-                    # Their category is unavailable: stop re-selecting them for it. Only
-                    # when the batch returned something: get_videos_by_ids logs an API error
-                    # and returns no items, and that must not mark the batch as unavailable.
-                    if videos_data:
-                        cache.mark_category_unavailable(missing)
+                    # Their category is unavailable: stop re-selecting them for it. An API
+                    # error raises (below), so an empty answer here means all are gone.
+                    marked_count += cache.mark_category_unavailable(missing)
 
                 except Exception as e:
                     console.print(f"[red]Error fetching batch: {e}[/red]")
@@ -1268,7 +1267,10 @@ def fetch_metadata(playlist, batch_size, limit, since, days_ago, dry_run, verbos
                 console.print("\n  Failed video IDs:")
                 for vid in failed_ids:
                     console.print(f"    - {vid}")
-        
+        if marked_count:
+            console.print(f"  Marked {marked_count} videos as having no YouTube category "
+                          "(deleted or private); they will not be requested again")
+
         console.print(f"\nQuota used: {quota_cost} units")
         console.print(f"Remaining quota: {api_client.get_quota_remaining()}/10000")
         

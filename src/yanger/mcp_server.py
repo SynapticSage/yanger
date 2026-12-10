@@ -685,8 +685,9 @@ def backfill_order(db_path: Path, video_ids: List[str], pending: set, order_by: 
                              "fetch-metadata`, uses YouTube API quota)",
             "none_given": "{} were fetched but YouTube gave no category (deleted, private, "
                           "or none set)",
-            "not_imported": "{} are not in watch history or an imported playlist, and yanger "
-                            "caches categories only for those"}
+            # In no playlist, not "unwatched": watch_events outlive a removed History playlist.
+            "not_imported": "{} are in no imported playlist (the watch-history one "
+                            "included), and yanger caches categories only for videos in one"}
         reasons = [texts[k].format(n) for k, n in no_category.items() if n]
         warnings.append(f"{unknown['category']} queued videos have no cached YouTube "
                         "category, so music among them was judged by channel name and "

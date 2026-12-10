@@ -576,11 +576,15 @@ class YouTubeAPIClient:
             video_ids: List of YouTube video IDs (max 50 per call)
             
         Returns:
-            List of video metadata dictionaries
+            List of video metadata dictionaries; an id YouTube did not return is deleted
+            or private.
+
+        Raises:
+            HttpError (QuotaExceededError on quota) when a batch fails.
         """
         if not video_ids:
             return []
-        
+
         # YouTube API allows max 50 IDs per request
         batch_size = 50
         all_videos = []
@@ -615,7 +619,9 @@ class YouTubeAPIClient:
                 logger.error(f"Error fetching video metadata: {e}")
                 if e.resp.status == 403 and 'quotaExceeded' in str(e):
                     raise QuotaExceededError("YouTube API quota exceeded")
-                # Continue with next batch even if one fails
-                continue
+                # Raise, not skip: a missing id in a returned list means YouTube has no
+                # such video (fetch-metadata marks it, roadmap 4.15), so a failed batch
+                # must not come back looking like an answered one.
+                raise
         
         return all_videos
