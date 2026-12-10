@@ -191,16 +191,34 @@ def test_reset_follows_configured_cache_dir(home):
 
 
 @pytest.mark.parametrize("directory", [".", "Documents"])
-def test_reset_refuses_a_directory_yanger_does_not_own(home, directory):
-    """cache.directory is settable, so `reset --yes` must never rmtree HOME or a folder
-    with no cache.db in it."""
+def test_reset_deletes_only_the_cache_files_in_a_shared_folder(home, directory):
+    """cache.directory is settable, so a folder can hold cache.db next to the user's own
+    files. `reset --yes` deletes yanger's cache.db (and its -wal/-shm) and nothing else."""
     (home / "Documents").mkdir()
-    (home / "Documents" / "keep.txt").write_text("mine")
+    (home / "Documents" / "thesis.txt").write_text("mine")
     _user_config(home, {"cache": {"directory": directory}})
+    PersistentCache()                                     # yanger creates cache.db there
+    cache_dir = home / directory
+    assert (cache_dir / "cache.db").exists()
     result = CliRunner().invoke(cli, ["reset", "--reset-cache", "--yes"])
-    assert result.exit_code == 1
-    assert "Refusing" in result.output
-    assert (home / "Documents" / "keep.txt").read_text() == "mine"
+    assert result.exit_code == 0, result.output
+    assert not any(cache_dir.glob("cache.db*"))
+    assert (home / "Documents" / "thesis.txt").read_text() == "mine"
+    assert (home / ".config" / "yanger" / "config.yaml").exists()
+    output = " ".join(result.output.split())               # rich wraps long lines
+    assert "left" in output and "not yanger's cache" in output
+
+
+def test_reset_with_no_cache_db_deletes_nothing_and_says_so(home):
+    """The default ~/.cache/yanger can hold only the transcripts export folder: reset
+    reports there is no cache, exits 0, and leaves the exports alone."""
+    exports = home / ".cache" / "yanger" / "transcripts"
+    exports.mkdir(parents=True)
+    (exports / "abc.txt").write_text("export")
+    result = CliRunner().invoke(cli, ["reset", "--reset-cache", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert "No cache.db" in result.output
+    assert (exports / "abc.txt").read_text() == "export"
 
 
 # ----- ui.confirm_delete -----------------------------------------------------------
@@ -280,3 +298,53 @@ def test_save_settings_writes_no_removed_keys(home):
     save_settings(Settings(), home / "out")
     data = yaml.safe_load((home / "out" / "config.yaml").read_text())
     assert "keybindings" not in data and removed_keys_in(data) == []
+
+
+# ----- review fixes ------------------------------------------------------------------
+
+def test_env_cache_dir_is_reported_by_set(monkeypatch):
+    """$YANGER_CACHE_DIR wins over cache.directory, so `:set cache.directory` must say so."""
+    assert settable.env_note("cache.directory") is None
+    monkeypatch.setenv("YANGER_CACHE_DIR", "/somewhere")
+    assert "YANGER_CACHE_DIR" in settable.env_note("cache.directory")
+
+
+def test_removed_cache_ttl_warns():
+    """The old default_config.yaml shipped `cache: ttl: 3600`, which nothing ever read."""
+    assert removed_keys_in({"cache": {"ttl": 3600, "ttl_days": 7}}) == ["cache.ttl"]
+
+
+def test_quota_thresholds_out_of_order_fall_back_and_are_reported(home):
+    config_dir = _user_config(home, {"youtube": {"quota_warning_threshold": 9500,
+                                                 "quota_critical_threshold": 9000}})
+    notes: list = []
+    settings = load_settings(config_dir=config_dir, warnings=notes)
+    assert (settings.youtube.quota_warning_threshold,
+            settings.youtube.quota_critical_threshold) == (7500, 9000)
+    assert len(notes) == 1 and "quota_warning_threshold" in notes[0]
+    assert "below" in notes[0]
+
+
+def test_set_refuses_quota_thresholds_out_of_order():
+    settings = Settings()
+    with pytest.raises(settable.SettingError, match="below"):
+        settable.parse_value(settings, "youtube.quota_warning_threshold", "9000")
+    with pytest.raises(settable.SettingError, match="above"):
+        settable.parse_value(settings, "youtube.quota_critical_threshold", "7500")
+    assert settable.parse_value(settings, "youtube.quota_warning_threshold", "8999") == 8999
+
+
+def test_bad_value_note_names_the_file_that_set_it(home, monkeypatch):
+    """A bad value that came from default_config.yaml names that file, not a user
+    config.yaml that may not exist."""
+    default = home / "default_config.yaml"
+    default.write_text(yaml.safe_dump({"cache": {"ttl_days": 0}}))
+    monkeypatch.setattr(settings_mod, "DEFAULT_CONFIG_PATH", default)
+    notes: list = []
+    load_settings(config_dir=home / "no-such-dir", warnings=notes)
+    assert len(notes) == 1 and str(default) in notes[0] and "no-such-dir" not in notes[0]
+
+    config_dir = _user_config(home, {"cache": {"ttl_days": "x"}})
+    notes = []
+    load_settings(config_dir=config_dir, warnings=notes)
+    assert len(notes) == 1 and str(config_dir / "config.yaml") in notes[0]

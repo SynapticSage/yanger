@@ -182,8 +182,8 @@ def reset(reset_token: bool, reset_cache: bool, reset_config: bool, yes: bool):
     directory default_cache_dir() resolves ($YANGER_CACHE_DIR, else config.yaml's
     cache.directory, else ~/.cache/yanger), and the user config at
     ~/.config/yanger/config.yaml. Each destructive action prompts for confirmation
-    unless --yes is given. It refuses to delete a cache directory that holds no cache.db
-    or that is your home directory or one of its parents.
+    unless --yes is given. The cache reset deletes only cache.db and its -wal/-shm/-journal
+    files, never the folder's other contents, since cache.directory can name a shared folder.
     """
     if not any([reset_token, reset_cache, reset_config]):
         console.print("Nothing to reset. Use --help to see options.")
@@ -203,21 +203,26 @@ def reset(reset_token: bool, reset_cache: bool, reset_config: bool, yes: bool):
         # default_cache_dir() is the same resolver PersistentCache uses, so this can
         # never target a stale path (previously removed a nonexistent ./.yanger_cache).
         cache_dir = default_cache_dir()
-        # cache.directory is settable, so never rmtree a folder yanger does not own.
+        # cache.directory can name a shared folder, and cache.db there proves nothing about
+        # the rest of it: delete only the files yanger writes, never the folder's contents.
         from rich.markup import escape
-        if cache_dir.exists() and (Path.home().resolve().is_relative_to(cache_dir.resolve())
-                                   or not (cache_dir / "cache.db").exists()):
-            console.print(f"[red]Refusing to delete {escape(str(cache_dir))}:[/red] it holds no "
-                          "cache.db, or it is your home directory or one of its parents. "
-                          "Check cache.directory in config.yaml and $YANGER_CACHE_DIR.")
-            sys.exit(1)
-        if cache_dir.exists():
-            if yes or click.confirm(f"Delete offline cache ({cache_dir})? This cannot be undone."):
-                import shutil
-                shutil.rmtree(cache_dir)
-                console.print(f"[green]✓[/green] Cleared cache directory ({cache_dir})")
-        else:
-            console.print(f"No cache directory found ({cache_dir})")
+        db_files = [cache_dir / f"cache.db{suffix}" for suffix in ("", "-wal", "-shm", "-journal")]
+        if not (cache_dir / "cache.db").exists():
+            console.print(f"No cache directory found ({escape(str(cache_dir))})" if not cache_dir.exists()
+                          else f"No cache.db in {escape(str(cache_dir))}; nothing to delete")
+        elif yes or click.confirm(f"Delete offline cache ({cache_dir / 'cache.db'})? "
+                                  "This cannot be undone."):
+            for path in db_files:
+                path.unlink(missing_ok=True)
+            others = sorted(p.name for p in cache_dir.iterdir())
+            if others:
+                console.print(f"[green]✓[/green] Deleted the cache in {escape(str(cache_dir))}; "
+                              f"left {len(others)} other entr{'y' if len(others) == 1 else 'ies'} "
+                              f"there, not yanger's cache: {escape(', '.join(others[:5]))}"
+                              f"{', ...' if len(others) > 5 else ''}")
+            else:
+                cache_dir.rmdir()
+                console.print(f"[green]✓[/green] Cleared cache directory ({escape(str(cache_dir))})")
 
     if reset_config:
         # The real user config is ~/.config/yanger/config.yaml (settings.py), not the

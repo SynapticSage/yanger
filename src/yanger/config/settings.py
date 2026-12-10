@@ -182,7 +182,7 @@ class Settings:
 REMOVED_KEYS = frozenset({
     "ui.show_hidden", "ui.preview_lines", "ui.column_ratios", "ui.show_icons",
     "ui.auto_refresh", "ui.refresh_interval",
-    "cache.enabled", "cache.persistent", "cache.max_size_mb",
+    "cache.enabled", "cache.persistent", "cache.max_size_mb", "cache.ttl",
     "transcripts.store_in_db", "transcripts.store_compressed",
     "youtube.max_results_per_page",
     "keybindings",  # the whole section: key overrides live in keybindings.yaml
@@ -191,6 +191,7 @@ REMOVED_KEYS = frozenset({
 # The cache directory the old default_config.yaml shipped. `yanger proxy set` dumps every
 # field, so it can sit in a user's config.yaml without the user ever choosing it.
 LEGACY_CACHE_DIRECTORY = ".yanger_cache"
+DEFAULT_CONFIG_PATH = Path(__file__).parent.parent.parent.parent / "config" / "default_config.yaml"
 TTL_DAYS_RANGE = (1, 3650)
 QUOTA_THRESHOLD_RANGE = (1, 1_000_000)
 
@@ -243,8 +244,11 @@ _CHECKS = (
 )
 
 
-def _check_wired(settings: Settings, source: Path) -> List[str]:
-    """Put each wired value of the wrong type or range back to its default; say which."""
+def _check_wired(settings: Settings, source) -> List[str]:
+    """Put each wired value of the wrong type or range back to its default; say which.
+
+    ``source(section, name)`` is the config file that set the value, for the note.
+    """
     notes = []
     defaults = Settings()
     for section, name, ok, expected in _CHECKS:
@@ -253,12 +257,24 @@ def _check_wired(settings: Settings, source: Path) -> List[str]:
         if not ok(value):
             default = getattr(getattr(defaults, section), name)
             setattr(owner, name, default)
-            notes.append(f"{source} {section}.{name} is {value!r}, not {expected}; "
-                         f"using {default!r}")
+            notes.append(f"{source(section, name)} {section}.{name} is {value!r}, not "
+                         f"{expected}; using {default!r}")
+    youtube = settings.youtube
+    if youtube.quota_warning_threshold >= youtube.quota_critical_threshold:
+        # StatusBar tests critical first, so the warning state could never show.
+        files = sorted({str(source("youtube", n)) for n in
+                        ("quota_warning_threshold", "quota_critical_threshold")})
+        notes.append(f"{' and '.join(files)} "
+                     f"youtube.quota_warning_threshold ({youtube.quota_warning_threshold}) must be "
+                     f"below quota_critical_threshold ({youtube.quota_critical_threshold}); using "
+                     f"{defaults.youtube.quota_warning_threshold} and "
+                     f"{defaults.youtube.quota_critical_threshold}")
+        youtube.quota_warning_threshold = defaults.youtube.quota_warning_threshold
+        youtube.quota_critical_threshold = defaults.youtube.quota_critical_threshold
     if settings.cache.directory == LEGACY_CACHE_DIRECTORY:
         settings.cache.directory = ""
-        notes.append(f"{source} cache.directory {LEGACY_CACHE_DIRECTORY!r} is the old shipped "
-                     "default, not a choice; ignoring it and using ~/.cache/yanger "
+        notes.append(f"{source('cache', 'directory')} cache.directory "
+                     f"{LEGACY_CACHE_DIRECTORY!r} is the old shipped default, not a choice; ignoring it and using ~/.cache/yanger "
                      "(delete the line, or set a real path)")
     return notes
 
@@ -273,8 +289,9 @@ def _settings_from_files(config_dir: Optional[Path] = None) -> Tuple[Settings, L
         config_dir = Path.home() / ".config" / "yanger"
     settings = Settings()
     notes: List[str] = []
+    user_data: Any = None
 
-    default_config_path = Path(__file__).parent.parent.parent.parent / "config" / "default_config.yaml"
+    default_config_path = DEFAULT_CONFIG_PATH
     if default_config_path.exists():
         try:
             with open(default_config_path) as f:
@@ -288,7 +305,7 @@ def _settings_from_files(config_dir: Optional[Path] = None) -> Tuple[Settings, L
     if user_config_path.exists():
         try:
             with open(user_config_path) as f:
-                data = yaml.safe_load(f)
+                data = user_data = yaml.safe_load(f)
             if removed := removed_keys_in(data):
                 notes.append(_removed_note(user_config_path, removed))
             if data:
@@ -296,7 +313,11 @@ def _settings_from_files(config_dir: Optional[Path] = None) -> Tuple[Settings, L
         except Exception as e:
             notes.append(f"Failed to load user config: {e}")
 
-    notes += _check_wired(settings, user_config_path)
+    def source(section: str, name: str) -> Path:
+        body = user_data.get(section) if isinstance(user_data, dict) else None
+        return user_config_path if isinstance(body, dict) and name in body else default_config_path
+
+    notes += _check_wired(settings, source)
     return settings, notes
 
 

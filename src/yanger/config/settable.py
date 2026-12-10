@@ -70,6 +70,7 @@ ENV: Dict[str, tuple] = {
     "transcripts.transcript_command": (("YANGER_TRANSCRIPT_COMMAND",),
                                        "overrides config.yaml from the next start"),
     "mcp.allow_custom_commands": (("YANGER_MCP_ALLOW_CUSTOM_COMMANDS",), "overrides config.yaml"),
+    "cache.directory": (("YANGER_CACHE_DIR",), "overrides config.yaml"),
     "transcripts.proxy.http_url": (("YANGER_PROXY_HTTP",), _FILLS_BLANK),
     "transcripts.proxy.https_url": (("YANGER_PROXY_HTTPS", "YANGER_PROXY_URL"), _FILLS_BLANK),
     "transcripts.proxy.webshare_username": (("YANGER_WEBSHARE_USER",), _FILLS_BLANK),
@@ -144,6 +145,15 @@ def parse_value(settings: Any, key: str, raw: str) -> Any:
         low, high = BOUNDS.get(key, (None, None))
         if (low is not None and value < low) or (high is not None and value > high):
             raise SettingError(f"{key} must be between {low} and {high}")
+        # The status bar tests critical first, so warning >= critical never shows a warning.
+        if key == "youtube.quota_warning_threshold" and \
+                value >= settings.youtube.quota_critical_threshold:
+            raise SettingError(f"{key} must be below quota_critical_threshold "
+                               f"({settings.youtube.quota_critical_threshold})")
+        if key == "youtube.quota_critical_threshold" and \
+                value <= settings.youtube.quota_warning_threshold:
+            raise SettingError(f"{key} must be above quota_warning_threshold "
+                               f"({settings.youtube.quota_warning_threshold})")
         return value
     if ftype is list:
         return [part for part in raw.replace(",", " ").split() if part]
