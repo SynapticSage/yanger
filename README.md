@@ -634,7 +634,7 @@ async def connect_yanger():
 | `get_video` | One video's metadata, transcript status and watch times in one call |
 | `find_duplicates` | Find duplicate videos |
 | `analyze_playlist` | Get playlist statistics |
-| `fabric_analyze` | Analyze video with Fabric patterns (the client's model via MCP sampling, or local Fabric) |
+| `fabric_analyze` | Analyze video with Fabric patterns (local Fabric, or the client's model via MCP sampling) |
 | `check_quota` | Check API quota usage |
 
 **Corpus tools (roadmap 4.9)**: `corpus_stats`, `get_transcript_segment`, `list_watch_events` and
@@ -686,10 +686,10 @@ memory for that session only and is not shared with the TUI's `u`/`U`.
 **Fabric Integration**:
 
 `fabric_analyze` and `fabric_analyze_batch` run a [Fabric](https://github.com/danielmiessler/fabric)
-pattern over video transcripts. When the MCP client supports sampling (it lets the server use the
-client's own model), the client's model runs the pattern prompt from
-`~/.config/fabric/patterns/<name>/system.md`: no Fabric binary or API key is needed, and the client
-may ask you to approve each request. Otherwise, with Fabric installed, it runs locally as before.
+pattern over video transcripts. With Fabric installed, the pattern runs locally. Without it, when
+the MCP client supports sampling (it lets the server use the client's own model), the client's model
+runs the pattern prompt from `~/.config/fabric/patterns/<name>/system.md`: no Fabric binary or API
+key is needed, and the client may ask you to approve each request.
 Pass `backend: "fabric"` or `backend: "sampling"` to force one. With neither available, the tool
 returns an error naming both options; a chosen backend that fails reports its own error.
 ```

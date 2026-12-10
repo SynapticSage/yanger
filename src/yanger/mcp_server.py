@@ -171,15 +171,15 @@ FABRIC_NOT_INSTALLED = {
 
 
 BACKEND_DESCRIPTION = (
-    "Runs on the connected client's own model via MCP sampling when the client supports it "
-    "(no local Fabric or API key needed; uses the pattern prompts in "
-    "~/.config/fabric/patterns/<name>/system.md), otherwise with local Fabric.")
+    "Runs with local Fabric when it is installed, otherwise on the connected client's own model "
+    "via MCP sampling when the client supports it (no local Fabric or API key needed; uses the "
+    "pattern prompts in ~/.config/fabric/patterns/<name>/system.md).")
 BACKEND_SCHEMA = {
     "type": "string",
     "enum": ["auto", "fabric", "sampling"],
     "default": "auto",
-    "description": "auto: the client's model via MCP sampling if it supports it, else local "
-                   "Fabric. fabric / sampling force one (an error if it is unavailable).",
+    "description": "auto: local Fabric if installed, else the client's model via MCP sampling. "
+                   "fabric / sampling force one (an error if it is unavailable).",
 }
 
 
@@ -1885,11 +1885,13 @@ class YangerMCPServer:
 
     def _resolve_llm_backend(self, requested: str):
         """Pick the backend once, up front: ``(backend, ctx, error)``, exactly one of
-        backend/error set. ``auto`` = client sampling, else local Fabric, else an error naming
+        backend/error set. ``auto`` = local Fabric, else client sampling, else an error naming
         both remedies. A backend that is chosen and then fails is never swapped for the other."""
         if requested not in ("auto", "fabric", "sampling"):
             return None, None, {"error": "invalid_arguments", "message": (
                 f"Unknown backend {requested!r}; use 'auto', 'fabric' or 'sampling'")}
+        if requested == "auto" and shutil.which("fabric"):
+            return "fabric", None, None
         ctx = None if requested == "fabric" else self._sampling_context()
         if ctx is not None:
             return "sampling", ctx, None
@@ -3586,6 +3588,7 @@ class YangerMCPServer:
             process = await asyncio.to_thread(
                 subprocess.run,
                 ["fabric", "--list"],
+                stdin=subprocess.DEVNULL,  # fd 0 is the JSON-RPC stream under `yanger mcp` (see 2.6)
                 capture_output=True,
                 text=True,
                 timeout=30,

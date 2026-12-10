@@ -366,8 +366,10 @@ def fetch_via_ytdlp(video_id: str, ytdlp_path: str,
     """
     url = f"https://www.youtube.com/watch?v={video_id}"
     try:
+        # fd 0 is the JSON-RPC stream under `yanger mcp` (see 2.6)
         proc = subprocess.run([ytdlp_path, "-J", "--skip-download", "--no-warnings", url],
-                              capture_output=True, text=True, timeout=timeout)
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, "ERROR: yt-dlp timed out"
     if proc.returncode != 0:

@@ -7,8 +7,8 @@ declares ``capabilities.sampling`` at initialize. yanger uses it to run a Fabric
 binary or API key.
 
 Load-bearing guarantees pinned here:
-- ``backend=auto`` uses the client's model when it declares sampling, else local Fabric, else a
-  clear ``fabric_not_installed`` error naming both remedies. Never a silent empty success.
+- ``backend=auto`` uses local Fabric when it is installed, else the client's model when it
+  declares sampling, else a clear ``fabric_not_installed`` error naming both remedies (0.16). Never a silent empty success.
 - A chosen backend that then fails reports that backend's error; there is no cross-fallback.
 - The capability probe fails closed on SDKs/clients that predate sampling or send odd shapes.
 
@@ -154,16 +154,6 @@ async def test_no_model_sends_no_model_preferences(tmp_path, patterns):
 
 # ---- (d) precedence under auto -----------------------------------------------------------
 
-async def test_auto_prefers_sampling_even_with_fabric_installed(tmp_path, patterns):
-    cb = Recorder()
-    with _fabric(True), patch("subprocess.run") as run:
-        out = await _call(_server(tmp_path), cb, "fabric_analyze",
-                          {"video_id": VID1, "pattern": "extract_wisdom"})
-    assert out["backend"] == "sampling"
-    run.assert_not_called()
-    assert len(cb.calls) == 1
-
-
 async def test_auto_falls_back_to_local_fabric_when_client_lacks_sampling(tmp_path, patterns):
     """Keeps the local-Fabric path: a client without sampling runs the subprocess as before."""
     with _fabric(True), patch("subprocess.run") as run:
@@ -267,7 +257,7 @@ async def test_sampling_failure_does_not_fall_back_to_fabric(tmp_path, patterns)
     cb = Recorder(t.ErrorData(code=-1, message="declined"))
     with _fabric(True), patch("subprocess.run") as run:
         out = await _call(_server(tmp_path), cb, "fabric_analyze",
-                          {"video_id": VID1, "pattern": "extract_wisdom"})
+                          {"video_id": VID1, "pattern": "extract_wisdom", "backend": "sampling"})
     assert out["error"] == "sampling_error"
     run.assert_not_called()
 
@@ -407,7 +397,7 @@ async def test_unreadable_pattern_prompt_is_pattern_not_found(tmp_path, patterns
 async def test_pattern_not_found_with_fabric_installed_suggests_backend_fabric(tmp_path, patterns):
     with _fabric(True):
         out = await _call(_server(tmp_path), Recorder(), "fabric_analyze",
-                          {"video_id": VID1, "pattern": "missing_pattern"})
+                          {"video_id": VID1, "pattern": "missing_pattern", "backend": "sampling"})
     assert out["error"] == "pattern_not_found"
     assert "backend='fabric'" in out["message"]
 
