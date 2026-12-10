@@ -16,8 +16,9 @@ are ``shlex.quote``d. Placeholders must sit as standalone arguments, not inside 
 ``{title}`` (per-video) is uploader-controlled, so it is SANITIZED by ``safe_title`` to one
 inert shell word before it is quoted, which keeps it a single argument even inside quotes. It
 must sit in argument position, never as the command (``eval {title}``, ``sh -c {title}``).
-Batch ``stdin`` pipes newline-joined URLs/ids into the command. Both are TUI-only: ``resolve_commands`` refuses them unless the
-caller passes ``interactive=True`` (the MCP tool does not).
+Batch ``stdin`` pipes newline-joined URLs/ids into the command. Both are TUI-only
+(``is_tui_only``): ``resolve_commands`` refuses them unless the caller passes
+``interactive=True`` (the MCP tool does not).
 """
 
 import os
@@ -123,6 +124,11 @@ def build_batch_command(template: str, videos, *, append: bool = True) -> str:
     return cmd
 
 
+def is_tui_only(spec: "CommandSpec") -> bool:
+    """{title} or stdin: needs the TUI's :run (interactive=True); MCP never offers or runs it."""
+    return spec.stdin is not None or "{title}" in spec.template
+
+
 def resolve_commands(
     spec: "CommandSpec", videos, *, interactive: bool = False
 ) -> "list[tuple[list[str], str]]":
@@ -140,7 +146,7 @@ def resolve_commands(
     bad title refuses the whole run rather than part of it.
     """
     if not interactive:
-        if spec.stdin is not None or "{title}" in spec.template:
+        if is_tui_only(spec):
             raise ValueError(f"command '{spec.name}' uses {{title}} or stdin, which is TUI-only "
                              "(:run); not available to non-interactive callers")
     elif spec.stdin is not None and spec.stdin not in (STDIN_URLS, STDIN_IDS):

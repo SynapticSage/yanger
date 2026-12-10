@@ -131,8 +131,10 @@ class MCPSettings:
     ``allow_custom_commands`` is an OPT-IN gate (default False) for the MCP
     ``run_custom_command`` tool, which lets a connected LLM invoke the user's registered
     custom commands (arbitrary shell, ``shell=True``) against videos. Off by default because
-    it is LLM-driven shell execution; only the user's own registered templates can run, and a
-    command flagged ``confirm: true`` is still refused over MCP (no interactive prompt exists).
+    it is LLM-driven shell execution; only the user's own registered templates can run. A
+    command flagged ``confirm: true`` runs over MCP only after the client's user approves it by
+    form elicitation; when the client cannot elicit, it is left out of the tool's enum and
+    refused (``yanger://commands`` still lists it, with ``confirm: true``).
     NB: enabling this exposes the ENTIRE registry, including any ``YANGER_CMD_*`` inherited from
     the MCP client's launch environment.
     """

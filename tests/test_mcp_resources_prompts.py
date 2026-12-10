@@ -54,6 +54,7 @@ def patterns(tmp_path, monkeypatch):
     (d / "bad name").mkdir()
     (d / "bad name" / "system.md").write_text(PROMPT)  # name fails the pattern charset
     monkeypatch.setattr(mod, "_fabric_patterns_dir", lambda: d)
+    monkeypatch.setattr(mod, "_bundled_patterns_dir", lambda: tmp_path / "no_bundled")  # 2.8
     return d
 
 
