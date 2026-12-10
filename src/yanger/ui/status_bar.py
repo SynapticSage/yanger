@@ -63,8 +63,12 @@ class StatusBar(Widget):
     status = reactive("")
     quota = reactive("")
     
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, warning_threshold: int = 7500, critical_threshold: int = 9000,
+                 **kwargs):
         super().__init__(*args, **kwargs)
+        # Units used today at which the quota turns yellow / red (youtube.quota_*_threshold).
+        self.warning_threshold = warning_threshold
+        self.critical_threshold = critical_threshold
         self.left_widget: Optional[Static] = None
         self.center_widget: Optional[Static] = None
         self.right_widget: Optional[Static] = None
@@ -123,12 +127,12 @@ class StatusBar(Widget):
                 try:
                     remaining_int = int(remaining)
                     total_int = int(total)
-                    used_pct = ((total_int - remaining_int) / total_int) * 100 if total_int else 0
+                    used = total_int - remaining_int
 
-                    if used_pct >= 90:
+                    if used >= self.critical_threshold:
                         self.right_widget.add_class("quota-critical")
                         self.right_widget.remove_class("quota-warning")
-                    elif used_pct >= 75:
+                    elif used >= self.warning_threshold:
                         self.right_widget.add_class("quota-warning")
                         self.right_widget.remove_class("quota-critical")
                     else:

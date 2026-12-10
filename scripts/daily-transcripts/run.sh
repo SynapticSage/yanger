@@ -22,7 +22,6 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-CACHE_DB="${YANGER_CACHE_DIR:-$HOME/.cache/yanger}/cache.db"
 BATCH="${BATCH:-15}"
 MODEL="claude-sonnet-5-5"
 
@@ -32,6 +31,9 @@ fail() {
     exit 1
 }
 trap 'fail "line $LINENO exited with status $?"' ERR
+# The cache yanger itself uses ($YANGER_CACHE_DIR, else config.yaml's cache.directory, else
+# ~/.cache/yanger), asked of yanger so this script and the TUI/MCP never diverge.
+CACHE_DB="$("$REPO/.venv/bin/python" -I -c 'from yanger.cache import default_cache_dir; print(default_cache_dir())')/cache.db"
 
 echo "=== $(date '+%F %T') daily transcripts (batch $BATCH, $MODEL)"
 cd "$REPO"

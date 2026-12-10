@@ -16,6 +16,8 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
+from .config import paths
+
 # Log to stderr (logging's default). NEVER print() here: this module is reachable
 # from the MCP stdio server, where stdout is the JSON-RPC channel.
 logger = logging.getLogger(__name__)
@@ -23,8 +25,8 @@ logger = logging.getLogger(__name__)
 # Single source of truth for where credentials live. The TUI, CLI and MCP server
 # must all agree, or `yanger auth` writes a token the MCP server can't find.
 def config_dir() -> Path:
-    """User config dir, resolved at call time (honors $HOME changes and tests)."""
-    return Path.home() / ".config" / "yanger"
+    """User config dir, resolved at call time by config.paths (XDG, legacy fallback)."""
+    return paths.config_dir()
 
 
 def resolve_token_file(configured: Optional[str] = None) -> Path:
@@ -32,7 +34,7 @@ def resolve_token_file(configured: Optional[str] = None) -> Path:
 
     An absolute configured path wins; a relative one is anchored under the
     config dir (never the arbitrary process cwd). When unset, prefer the
-    canonical ``~/.config/yanger/token.json`` but fall back to a legacy
+    canonical ``config_dir()/token.json`` but fall back to a legacy
     ``./token.json`` if one already exists, so existing setups keep working.
     """
     if configured:

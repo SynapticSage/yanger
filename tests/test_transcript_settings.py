@@ -25,8 +25,6 @@ class TestTranscriptSettings:
 
         assert settings.enabled is True
         assert settings.auto_fetch is False
-        assert settings.store_in_db is True
-        assert settings.store_compressed is True
         assert settings.export_directory is None
         assert settings.export_txt is True
         assert settings.export_json is True
@@ -37,8 +35,6 @@ class TestTranscriptSettings:
         settings = TranscriptSettings(
             enabled=False,
             auto_fetch=True,
-            store_in_db=False,
-            store_compressed=False,
             export_directory="/tmp/transcripts",
             export_txt=False,
             export_json=False,
@@ -47,8 +43,6 @@ class TestTranscriptSettings:
 
         assert settings.enabled is False
         assert settings.auto_fetch is True
-        assert settings.store_in_db is False
-        assert settings.store_compressed is False
         assert settings.export_directory == "/tmp/transcripts"
         assert settings.export_txt is False
         assert settings.export_json is False
@@ -87,7 +81,7 @@ class TestSettingsIntegration:
         assert settings.transcripts.auto_fetch is True
         assert settings.transcripts.languages == ['es', 'en']
         # Other fields should have defaults
-        assert settings.transcripts.store_in_db is True
+        assert settings.transcripts.export_txt is True
 
     def test_settings_from_dict_partial_transcripts(self):
         """Test loading partial transcript settings uses defaults."""
@@ -103,7 +97,7 @@ class TestSettingsIntegration:
         assert settings.transcripts.auto_fetch is True
         # Default fields
         assert settings.transcripts.enabled is True
-        assert settings.transcripts.store_compressed is True
+        assert settings.transcripts.export_json is True
 
     def test_settings_merge_transcripts(self):
         """Test merging transcript settings."""
@@ -141,8 +135,6 @@ class TestConfigFileLoading:
             assert 'transcripts' in config
             assert config['transcripts']['enabled'] is True
             assert config['transcripts']['auto_fetch'] is False
-            assert config['transcripts']['store_in_db'] is True
-            assert config['transcripts']['store_compressed'] is True
             assert config['transcripts']['languages'] == ["en"]
 
     def test_load_custom_user_config(self, tmp_path):
@@ -156,7 +148,7 @@ class TestConfigFileLoading:
             'transcripts': {
                 'enabled': True,
                 'auto_fetch': True,
-                'store_compressed': False,
+                'export_txt': False,
                 'export_directory': str(tmp_path / "my_transcripts"),
                 'languages': ['es', 'en', 'fr']
             }
@@ -170,7 +162,7 @@ class TestConfigFileLoading:
 
         assert settings.transcripts.enabled is True
         assert settings.transcripts.auto_fetch is True
-        assert settings.transcripts.store_compressed is False
+        assert settings.transcripts.export_txt is False
         assert settings.transcripts.export_directory == str(tmp_path / "my_transcripts")
         assert settings.transcripts.languages == ['es', 'en', 'fr']
 
@@ -222,8 +214,6 @@ class TestSettingsValidation:
 
         assert isinstance(settings.enabled, bool)
         assert isinstance(settings.auto_fetch, bool)
-        assert isinstance(settings.store_in_db, bool)
-        assert isinstance(settings.store_compressed, bool)
         assert isinstance(settings.export_txt, bool)
         assert isinstance(settings.export_json, bool)
 
@@ -239,18 +229,6 @@ class TestSettingsValidation:
 
         settings2 = TranscriptSettings(export_directory="/tmp/test")
         assert settings2.export_directory == "/tmp/test"
-
-    def test_inconsistent_config_handled(self):
-        """Test handling of inconsistent configurations."""
-        # Store in DB disabled but compressed enabled
-        settings = TranscriptSettings(
-            store_in_db=False,
-            store_compressed=True
-        )
-
-        # Should accept the configuration (app can handle logic)
-        assert settings.store_in_db is False
-        assert settings.store_compressed is True
 
 
 class TestSettingsSerialization:
@@ -268,7 +246,6 @@ class TestSettingsSerialization:
         assert transcripts_dict['auto_fetch'] is True
         assert transcripts_dict['languages'] == ["es", "en"]
         assert 'enabled' in transcripts_dict
-        assert 'store_in_db' in transcripts_dict
 
 
 class TestSaveUserSettingCommands:

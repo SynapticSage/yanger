@@ -3,60 +3,22 @@
 
 ui:
   colorscheme: default
-  show_hidden: false # Show private playlists
-  preview_lines: 10
-  column_ratios: [0.3, 0.4, 0.3]
-  show_icons: true
-  confirm_delete: true
-  auto_refresh: false
-  refresh_interval: 300 # seconds
+  confirm_delete: true # dD asks before removing videos (u undoes it); gd always asks
 
-keybindings:
-  # General
-  quit: ["q", "Q"]
-  help: ["?"]
-  command: [":"]
-  search: ["/"]
-
-  # Navigation
-  up: ["k", "up"]
-  down: ["j", "down"]
-  left: ["h", "left"]
-  right: ["l", "right"]
-  top: ["g", "g"]
-  bottom: ["G"]
-
-  # Selection
-  mark: [" "] # space
-  visual: ["v"]
-  unselect_all: ["u", "v"]
-  invert_selection: ["V"]
-
-  # Operations
-  copy: ["y", "y"]
-  cut: ["d", "d"]
-  paste: ["p", "p"]
-  delete: ["d", "D"]
-  rename: ["c", "w"]
-
-  # Playlist operations
-  new_playlist: ["g", "n"]
-  delete_playlist: ["g", "d"]
-  refresh: ["g", "r"]
-  refresh_all: ["g", "R"]
+# Key overrides live in keybindings.yaml in the config folder, $XDG_CONFIG_HOME/yanger or
+# ~/.config/yanger (see config/keybindings.yaml).
 
 cache:
-  enabled: true
-  directory: ".yanger_cache"
-  ttl: 3600 # 1 hour
-  max_size_mb: 100
+  # Where the cache lives. Empty = $XDG_CACHE_HOME/yanger, else ~/.cache/yanger. A relative
+  # path is relative to your home directory. $YANGER_CACHE_DIR wins over this. Used by the TUI, MCP, CLI and reset.
+  # directory: ""
+  ttl_days: 7 # playlists cached longer ago than this are refetched
+  auto_cleanup: true # drop expired playlists each time the cache is opened
   load_on_startup: true # false: start empty and load with Ctrl+R
 
 transcripts:
   enabled: true
   auto_fetch: false # Automatically fetch transcripts on hover (vs manual with 'gt')
-  store_in_db: true # Store transcripts in SQLite database
-  store_compressed: true # Compress transcripts with gzip to save space
   export_directory: "~/.cache/yanger/transcripts" # External folder for transcript files (null = disabled, or path like ~/.cache/yanger/transcripts)
   export_txt: true # Export plain text transcript files
   export_json: true # Export JSON files with timestamps and metadata
@@ -74,11 +36,11 @@ transcripts:
   fetch_gap_max_seconds: 40
 
 youtube:
-  # Leave empty to auto-resolve to ~/.config/yanger/{client_secret,token}.json
+  # Leave empty to auto-resolve to {client_secret,token}.json in the config folder
+  # ($XDG_CONFIG_HOME/yanger, else ~/.config/yanger)
   # (with legacy ./config fallbacks). Set an absolute path to override.
   client_secrets_file: ""
   token_file: ""
-  max_results_per_page: 50
   quota_warning_threshold: 7500 # 75%
   quota_critical_threshold: 9000 # 90%
 

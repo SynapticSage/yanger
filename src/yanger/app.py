@@ -20,16 +20,13 @@ from textual.containers import Container, Horizontal, Vertical
 from textual.widgets import Header, Static
 from textual.reactive import reactive
 from textual import events
-try:
-    from textual.markup import escape as escape_markup
-except ImportError:  # Textual < 2.0 parses Rich markup (the pin allows >=0.86)
-    from rich.markup import escape as escape_markup
 
 from .auth import YouTubeAuth
 from .api_client import YouTubeAPIClient
 from .models import Playlist, Video, Clipboard, PrivacyStatus
 from .ui.miller_view import MillerView, PlaylistSelected, VideoSelected, MarksChanged, SearchStatusUpdate, SortMenuRequest
 from .ui.status_bar import StatusBar
+from .ui.markup import escape_markup
 from .ui.help_overlay import HelpOverlay
 from .ui.command_input import CommandInput, parse_command
 from .ui.playlist_creation_modal import PlaylistCreationModal, PlaylistCreated
@@ -38,7 +35,7 @@ from .ui.confirmation_modal import ConfirmationModal, ConfirmationResult
 from .ui.bulkedit_preview import BulkEditPreview, BulkEditConfirmed, BulkEditCancelled
 from .cache import PersistentCache
 from .keybindings import registry, KeySequenceMatcher, MatchResult, load_keybinding_overrides
-from .config import settable
+from .config import paths, settable
 from .config.settings import load_settings, save_user_setting
 from .core.transcript_command import (
     build_command,
@@ -179,7 +176,7 @@ class YouTubeRangerApp(App):
         """
         super().__init__()
         
-        self.config_dir = config_dir or Path.home() / ".config" / "yanger"
+        self.config_dir = config_dir or paths.config_dir()
         self.use_cache = use_cache
         
         # Initialize command logger if a real log-file path was specified. The isinstance guard
@@ -214,8 +211,10 @@ class YouTubeRangerApp(App):
         self._transcript_worker = None  # the paced marked-video transcript fetch (g t)
         self.playlists_loaded: bool = False  # Track if playlists have been loaded
         
-        # Settings
-        self.settings = load_settings()
+        # Settings. Config problems (a removed key, a bad value) are logged now and shown
+        # once in on_mount, next to the keybinding warnings: a log line is invisible here.
+        self._config_warnings: List[str] = []
+        self.settings = load_settings(warnings=self._config_warnings)
         
         # User key overrides (roadmap 3.5). Applied on every construction, which also resets
         # the process-global registry; warnings are logged now and shown once in on_mount.
@@ -259,7 +258,9 @@ class YouTubeRangerApp(App):
         yield self.command_input
         
         # Status bar at bottom (below command input when visible)
-        yield StatusBar(id="status-bar")
+        yield StatusBar(id="status-bar",
+                        warning_threshold=self.settings.youtube.quota_warning_threshold,
+                        critical_threshold=self.settings.youtube.quota_critical_threshold)
 
         # Help is a ModalScreen pushed on demand (see action_help), not an embedded widget.
     
@@ -299,8 +300,8 @@ class YouTubeRangerApp(App):
         keymap = registry.binding_keymap()  # empty unless _KEYMAP_SUPPORTED (see __init__)
         if keymap:
             self.set_keymap(keymap)
-        for warning in self._keybinding_warnings:
-            self.notify(warning, severity="warning", timeout=10)
+        for warning in self._config_warnings + self._keybinding_warnings:
+            self.notify(escape_markup(warning), severity="warning", timeout=10)
         try:
             # Best-effort: ensure our CSS is loaded even when running from a
             # different working directory (e.g. editable installs, tests)
@@ -359,7 +360,7 @@ class YouTubeRangerApp(App):
             
         except Exception as e:
             logger.error(f"Error during initialization: {e}")
-            self.notify(f"Initialization error: {e}", severity="error")
+            self.notify(f"Initialization error: {escape_markup(str(e))}", severity="error")
             self.exit(1)
     
     def _append_virtual_playlists(self) -> None:
@@ -455,7 +456,7 @@ class YouTubeRangerApp(App):
             self.api_client = None
         except Exception as e:
             self.notify(
-                f"Authentication error: {e}\n"
+                f"Authentication error: {escape_markup(str(e))}\n"
                 "Running in offline mode (virtual playlists only).\n"
                 "Run 'yanger auth' to re-authenticate.",
                 severity="warning",
@@ -506,7 +507,7 @@ class YouTubeRangerApp(App):
                     # Update status
                     if self.status_bar:
                         self.status_bar.update_status(
-                            f"Loaded {len(self.playlists)} playlists [cached]",
+                            escape_markup(f"Loaded {len(self.playlists)} playlists [cached]"),
                             f"{self.api_client.get_quota_remaining()}/10000"
                         )
                     
@@ -559,7 +560,7 @@ class YouTubeRangerApp(App):
                 
         except Exception as e:
             logger.error(f"Error loading playlists: {e}")
-            self.notify(f"Failed to load playlists: {e}", severity="error")
+            self.notify(f"Failed to load playlists: {escape_markup(str(e))}", severity="error")
             # Log error
             if self.command_logger:
                 self.command_logger.log_error(str(e), "load_playlists")
@@ -659,7 +660,7 @@ class YouTubeRangerApp(App):
                                           videos_without_metadata[:batch_size], 
                                           virtual_id)
                     
-                    self.notify(f"Loaded {len(self.current_videos)} videos from {playlist.title}", timeout=2)
+                    self.notify(f"Loaded {len(self.current_videos)} videos from {escape_markup(playlist.title)}", timeout=2)
                     return
 
             # Everything past here needs the live API; offline mode stops here.
@@ -705,7 +706,7 @@ class YouTubeRangerApp(App):
                     # Update status
                     if self.status_bar:
                         self.status_bar.update_context(
-                            f"{playlist.title} ({len(self.current_videos)} videos) [cached]"
+                            escape_markup(f"{playlist.title} ({len(self.current_videos)} videos) [cached]")
                         )
                         
                     logger.debug(f"Loaded {len(cached_videos)} videos from cache for {playlist.title}")
@@ -760,13 +761,13 @@ class YouTubeRangerApp(App):
             if self.status_bar:
                 quota_info = f"{self.api_client.get_quota_remaining()}/10000"
                 self.status_bar.update_context(
-                    f"{playlist.title} ({len(self.current_videos)} videos)"
+                    f"{escape_markup(playlist.title)} ({len(self.current_videos)} videos)"
                 )
                 self.status_bar.update_status("", quota_info)
                 
         except Exception as e:
             logger.error(f"Error loading videos: {e}")
-            self.notify(f"Failed to load videos: {e}", severity="error")
+            self.notify(f"Failed to load videos: {escape_markup(str(e))}", severity="error")
     
     def check_action(self, action: str, parameters):  # type: ignore[override]
         """Gate global bindings while a modal/pushed screen is open.
@@ -804,7 +805,7 @@ class YouTubeRangerApp(App):
         elif self.current_playlist:
             # Force refresh current playlist from API
             await self.load_playlist_videos(self.current_playlist, force_refresh=True)
-            self.notify(f"Refreshed {self.current_playlist.title}", timeout=2)
+            self.notify(f"Refreshed {escape_markup(self.current_playlist.title)}", timeout=2)
         else:
             # Force refresh playlist list
             await self.load_playlists(force_refresh=True)
@@ -879,7 +880,7 @@ class YouTubeRangerApp(App):
                 video = self.miller_view.video_column.videos[self.miller_view.video_column.selected_index]
                 url = f"https://www.youtube.com/watch?v={video.id}"
                 webbrowser.open(url)
-                self.notify(f"Opened video in browser: {video.title}", timeout=2)
+                self.notify(f"Opened video in browser: {escape_markup(video.title)}", timeout=2)
                 return
         
         # Check if we're in playlist column
@@ -910,7 +911,7 @@ class YouTubeRangerApp(App):
                 url = f"https://www.youtube.com/playlist?list={self.current_playlist.id}"
             
             webbrowser.open(url)
-            self.notify(f"Opened playlist in browser: {self.current_playlist.title}", timeout=2)
+            self.notify(f"Opened playlist in browser: {escape_markup(self.current_playlist.title)}", timeout=2)
             return
         
         # No selection
@@ -944,11 +945,11 @@ class YouTubeRangerApp(App):
             self.copy_to_clipboard(text)
             via = "the terminal (OSC 52; needs terminal support)"
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
-            self._notify_status(f"Copy failed: {e}", error=True)
+            self._notify_status(f"Copy failed: {escape_markup(str(e))}", error=True)
             return
 
         shown = lines[0] if len(lines) == 1 else f"{len(lines)} {noun}"
-        self.notify(f"Copied {shown} via {via}".replace("[", "\\["), timeout=3)
+        self.notify(escape_markup(f"Copied {shown} via {via}"), timeout=3)
 
     def action_undo(self) -> None:
         """Undo the last operation."""
@@ -992,7 +993,7 @@ class YouTubeRangerApp(App):
                     if self.current_playlist:
                         await self.load_playlist_videos(self.current_playlist)
                 
-                self.notify(f"Undone: {description}", timeout=2)
+                self.notify(f"Undone: {escape_markup(str(description))}", timeout=2)
                 
                 # Update status bar
                 if self.status_bar:
@@ -1010,7 +1011,7 @@ class YouTubeRangerApp(App):
                 self.notify("Undo failed", severity="error", timeout=2)
         except Exception as e:
             logger.error(f"Error during undo: {e}")
-            self.notify(f"Undo failed: {e}", severity="error")
+            self.notify(f"Undo failed: {escape_markup(str(e))}", severity="error")
     
     def action_redo(self) -> None:
         """Redo the last undone operation."""
@@ -1054,7 +1055,7 @@ class YouTubeRangerApp(App):
                     if self.current_playlist:
                         await self.load_playlist_videos(self.current_playlist)
                 
-                self.notify(f"Redone: {description}", timeout=2)
+                self.notify(f"Redone: {escape_markup(str(description))}", timeout=2)
                 
                 # Update status bar
                 if self.status_bar:
@@ -1072,7 +1073,7 @@ class YouTubeRangerApp(App):
                 self.notify("Redo failed", severity="error", timeout=2)
         except Exception as e:
             logger.error(f"Error during redo: {e}")
-            self.notify(f"Redo failed: {e}", severity="error")
+            self.notify(f"Redo failed: {escape_markup(str(e))}", severity="error")
     
     def action_new_playlist(self) -> None:
         """Show modal to create a new playlist."""
@@ -1174,7 +1175,8 @@ class YouTubeRangerApp(App):
                 if self.current_video and self.current_video.id == video.id:
                     if self.status_bar:
                         lang_str = f"{transcript_data.language}" + (" [auto]" if transcript_data.auto_generated else "")
-                        self.status_bar.update_status(f"Transcript loaded ({lang_str})", "")
+                        self.status_bar.update_status(
+                            f"Transcript loaded ({escape_markup(lang_str)})", "")
                     if self.miller_view and self.miller_view.preview_pane:
                         await self.miller_view.preview_pane.show_video(video)
         except Exception as e:
@@ -1203,7 +1205,7 @@ class YouTubeRangerApp(App):
                 return
 
         # Show feedback that fetch is starting
-        self.notify(f"Fetching transcript for: {self.current_video.title[:50]}...")
+        self.notify(f"Fetching transcript for: {escape_markup(self.current_video.title[:50])}...")
 
         # Use the shared fetch+cache service (owns compress/cache + terminal policy).
         from .core.transcript_fetcher import fetch_and_cache_transcript
@@ -1216,7 +1218,7 @@ class YouTubeRangerApp(App):
 
         if status == 'SUCCESS' and transcript_data:
             lang_str = f"{transcript_data.language}" + (" [auto]" if transcript_data.auto_generated else "")
-            self.notify(f"Transcript fetched ({lang_str})", timeout=3)
+            self.notify(f"Transcript fetched ({escape_markup(lang_str)})", timeout=3)
 
             # Refresh preview pane to show transcript
             if self.miller_view and self.miller_view.preview_pane:
@@ -1227,9 +1229,10 @@ class YouTubeRangerApp(App):
             self.notify("No transcript available for this video", severity="warning")
         elif status == 'IP_BLOCKED':
             self.notify(
-                "YouTube is refusing caption requests from this IP "
-                f"({describe_attempts(fetcher)}). Nothing was cached; try again later, from "
-                "another network, or through a proxy: yanger proxy set ...".replace("[", "\\["),
+                escape_markup(
+                    "YouTube is refusing caption requests from this IP "
+                    f"({describe_attempts(fetcher)}). Nothing was cached; try again later, "
+                    "from another network, or through a proxy: yanger proxy set ..."),
                 severity="error",
             )
             logger.error(f"Transcript fetch for {self.current_video.id}: IP_BLOCKED")
@@ -1238,7 +1241,7 @@ class YouTubeRangerApp(App):
             error_msg = "Error fetching transcript"
             if status.startswith('ERROR:'):
                 error_details = status[6:].strip()  # Remove "ERROR:" prefix
-                error_msg = f"Transcript error: {error_details}"
+                error_msg = f"Transcript error: {escape_markup(error_details)}"
 
             self.notify(error_msg, severity="error")
             logger.error(f"Transcript fetch failed for {self.current_video.id}: {status}")
@@ -1258,7 +1261,7 @@ class YouTubeRangerApp(App):
         try:
             gap = fetch_gap(self.settings.transcripts)
         except ValueError as e:
-            self._notify_status(f"{e}; nothing was fetched", error=True)
+            self._notify_status(f"{escape_markup(str(e))}; nothing was fetched", error=True)
             return
         self._transcript_worker = self.run_worker(
             self._fetch_transcripts_paced(marked, gap, refetch), group="transcripts",
@@ -1269,9 +1272,9 @@ class YouTubeRangerApp(App):
             return
         filled = round(20 * done / total)
         bar = "█" * filled + "░" * (20 - filled)
-        self.status_bar.update_status(
+        self.status_bar.update_status(escape_markup(
             f"Transcripts {bar} {done}/{total} · {phase} · paced {gap[0]}–{gap[1]} s apart "
-            f"to avoid an IP block · Esc stops".replace("[", "\\["), "")
+            f"to avoid an IP block · Esc stops"), "")
 
     async def _fetch_transcripts_paced(self, videos: List[Video], gap,
                                        refetch: bool = False) -> None:
@@ -1322,7 +1325,7 @@ class YouTubeRangerApp(App):
         if blocked:
             summary += (f". Stopped after {done} of {total}: YouTube is refusing caption "
                         f"requests from this IP ({blocked}); the rest were not tried")
-        self.notify(summary.replace("[", "\\["), timeout=10,
+        self.notify(escape_markup(summary), timeout=10,
                     severity="error" if blocked or counts["failed"] else "information")
         if (self.current_video and self.miller_view and self.miller_view.preview_pane
                 and any(v.id == self.current_video.id for v in videos)):
@@ -1640,7 +1643,7 @@ class YouTubeRangerApp(App):
             )
             
         except Exception as e:
-            self.notify(f"Error fetching metadata: {e}", severity="error")
+            self.notify(f"Error fetching metadata: {escape_markup(str(e))}", severity="error")
             logger.error(f"Error fetching metadata: {e}")
     
     async def _auto_fetch_metadata_batch(self, video_ids: List[str], virtual_id: str) -> None:
@@ -1682,7 +1685,7 @@ class YouTubeRangerApp(App):
         """Handle marks changed message."""
         if self.status_bar and self.current_playlist:
             # Update context to show Mrk indicator
-            playlist_info = f"{self.current_playlist.title} ({len(self.current_videos)} videos)"
+            playlist_info = f"{escape_markup(self.current_playlist.title)} ({len(self.current_videos)} videos)"
             self.status_bar.update_context(playlist_info, marked_count=message.count)
             
             # Clear the status message if no marks
@@ -1736,7 +1739,7 @@ class YouTubeRangerApp(App):
             success = await asyncio.to_thread(self._operation_stack.execute, create_op)
             
             if success:
-                self.notify(f"Created playlist: {title}", timeout=2)
+                self.notify(f"Created playlist: {escape_markup(title)}", timeout=2)
                 
                 # Log playlist creation
                 if self.command_logger:
@@ -1760,7 +1763,7 @@ class YouTubeRangerApp(App):
                 
         except Exception as e:
             logger.error(f"Error creating playlist: {e}")
-            self.notify(f"Error: {e}", severity="error")
+            self.notify(f"Error: {escape_markup(str(e))}", severity="error")
     
     def on_item_renamed(self, message: ItemRenamed) -> None:
         """Handle rename from modal."""
@@ -1795,7 +1798,7 @@ class YouTubeRangerApp(App):
             success = await asyncio.to_thread(self._operation_stack.execute, rename_op)
             
             if success:
-                self.notify(f"Renamed {item_type}: {new_name}", timeout=2)
+                self.notify(f"Renamed {item_type}: {escape_markup(new_name)}", timeout=2)
                 
                 # Log rename operation
                 if self.command_logger:
@@ -1826,7 +1829,7 @@ class YouTubeRangerApp(App):
                 
         except Exception as e:
             logger.error(f"Error renaming {item_type}: {e}")
-            self.notify(f"Error: {e}", severity="error")
+            self.notify(f"Error: {escape_markup(str(e))}", severity="error")
     
     def on_sort_menu_request(self, message: SortMenuRequest) -> None:
         """Handle sort menu request."""
@@ -1900,7 +1903,7 @@ class YouTubeRangerApp(App):
                 # Cut current video
                 video = video_column.videos[video_column.selected_index]
                 self._clipboard.cut([video], self.current_playlist.id)
-                msg = f"Cut: {video.title}"
+                msg = f"Cut: {escape_markup(video.title)}"
                 # Log clipboard operation
                 if self.command_logger:
                     self.command_logger.log_clipboard("cut", 1, source=self.current_playlist.title)
@@ -1928,7 +1931,7 @@ class YouTubeRangerApp(App):
                 # Copy current video
                 video = video_column.videos[video_column.selected_index]
                 self._clipboard.copy([video], self.current_playlist.id)
-                msg = f"Copied: {video.title}"
+                msg = f"Copied: {escape_markup(video.title)}"
                 # Log clipboard operation
                 if self.command_logger:
                     self.command_logger.log_clipboard("copy", 1, source=self.current_playlist.title)
@@ -2041,7 +2044,7 @@ class YouTubeRangerApp(App):
                 
         except Exception as e:
             logger.error(f"Error pasting videos: {e}")
-            self.notify(f"Paste failed: {e}", severity="error")
+            self.notify(f"Paste failed: {escape_markup(str(e))}", severity="error")
     
     async def handle_export_command(self, args: List[str]) -> None:
         """Handle the export command.
@@ -2114,7 +2117,7 @@ class YouTubeRangerApp(App):
                 
                 self.notify(
                     f"Exported {stats['real_playlist_count']} real and "
-                    f"{stats['virtual_playlist_count']} virtual playlists to {output_path}",
+                    f"{stats['virtual_playlist_count']} virtual playlists to {escape_markup(str(output_path))}",
                     timeout=5
                 )
                 
@@ -2178,7 +2181,8 @@ class YouTubeRangerApp(App):
                             writer.writerows(export_data["videos"])
                 
                 self.notify(
-                    f"Exported {len(self.current_videos)} videos from '{self.current_playlist.title}' to {output_path}",
+                    f"Exported {len(self.current_videos)} videos from '{escape_markup(self.current_playlist.title)}' "
+                    f"to {escape_markup(str(output_path))}",
                     timeout=5
                 )
                 
@@ -2196,7 +2200,7 @@ class YouTubeRangerApp(App):
                 
         except Exception as e:
             logger.error(f"Export failed: {e}")
-            self.notify(f"Export failed: {e}", severity="error")
+            self.notify(f"Export failed: {escape_markup(str(e))}", severity="error")
     
     def execute_command(self, command: str) -> None:
         """Execute a command entered in command mode.
@@ -2250,7 +2254,7 @@ class YouTubeRangerApp(App):
                 Videos: {stats['video_count']}
                 Total Hits: {stats['total_hits']}
                 Size: {stats['cache_size_mb']:.2f} MB
-                Path: {stats['cache_path']}
+                Path: {escape_markup(str(stats['cache_path']))}
                 TTL: {stats['ttl_days']} days"""
                 self.notify(cache_info, timeout=10)
             elif args[0] == "clear":
@@ -2259,7 +2263,7 @@ class YouTubeRangerApp(App):
             elif args[0] == "expire" and len(args) > 1:
                 playlist_id = args[1]
                 self._cache.invalidate_playlist(playlist_id)
-                self.notify(f"Expired cache for playlist {playlist_id}", timeout=2)
+                self.notify(f"Expired cache for playlist {escape_markup(playlist_id)}", timeout=2)
             else:
                 self.notify("Usage: :cache [clear|expire <playlist_id>]", severity="warning")
                 
@@ -2334,7 +2338,7 @@ class YouTubeRangerApp(App):
                             self.notify("No matches found", severity="warning")
                     except Exception as e:
                         logger.error(f"Filter error: {e}")
-                        self.notify(f"Filter error: {e}", severity="error")
+                        self.notify(f"Filter error: {escape_markup(str(e))}", severity="error")
             
         elif cmd_name == "fetch-metadata":
             # Fetch metadata for current virtual playlist
@@ -2377,7 +2381,7 @@ class YouTubeRangerApp(App):
             if args == ["--refetch"]:
                 self.call_later(self.fetch_transcripts_for_selection, True)
             elif args:
-                self._notify_status(f"Unknown :transcript option {' '.join(args)!r}; "
+                self._notify_status(f"Unknown :transcript option {escape_markup(repr(' '.join(args)))}; "
                                     "the one option is --refetch", error=True)
             else:
                 self.call_later(self.run_transcript_for_current_video)
@@ -2396,7 +2400,7 @@ class YouTubeRangerApp(App):
 
         else:
             # Unknown command
-            self.notify(f"Unknown command: {cmd_name}", severity="error")
+            self.notify(f"Unknown command: {escape_markup(cmd_name)}", severity="error")
             
     def cancel_command(self) -> None:
         """Handle command cancellation."""
@@ -2433,7 +2437,7 @@ class YouTubeRangerApp(App):
                 exit_code = await asyncio.to_thread(run_transcript_command, cmd)
         except Exception as e:
             logger.error(f"Transcript command failed: {e}")
-            self._notify_status(f"Transcript command error: {e}", error=True)
+            self._notify_status(f"Transcript command error: {escape_markup(str(e))}", error=True)
             return
         finally:
             # Redraw the TUI after the external program returns.
@@ -2478,7 +2482,7 @@ class YouTubeRangerApp(App):
             )
             return
 
-        available = ", ".join(sorted(registry))
+        available = escape_markup(", ".join(sorted(registry)))
         if not args:
             self._notify_status(f"Usage: :run <name>   (available: {available})", error=True)
             return
@@ -2486,7 +2490,8 @@ class YouTubeRangerApp(App):
         name = args[0].strip().lower()
         spec = registry.get(name)
         if spec is None:
-            self._notify_status(f"Unknown command '{name}'. Available: {available}", error=True)
+            self._notify_status(f"Unknown command '{escape_markup(name)}'. Available: {available}",
+                                error=True)
             return
         if (name == TRANSCRIPT_COMMAND_NAME and transcript_template
                 and spec.template != transcript_template):
@@ -2504,7 +2509,8 @@ class YouTubeRangerApp(App):
         try:
             resolve_commands(spec, videos, interactive=True)
         except ValueError as e:
-            self._notify_status(f"Command '{name}': {e}", error=True)
+            self._notify_status(f"Command '{escape_markup(name)}': {escape_markup(str(e))}",
+                                error=True)
             return
 
         if spec.confirm or len(videos) > RUN_CONFIRM_THRESHOLD:
@@ -2514,8 +2520,8 @@ class YouTubeRangerApp(App):
             self._pending_run_videos = videos
             modal = ConfirmationModal(
                 title="Confirm Run",
-                message=f"Run '{name}' on {len(videos)} videos?",
-                details=f"Command: {spec.template}",
+                message=f"Run '{escape_markup(name)}' on {len(videos)} videos?",
+                details=f"Command: {escape_markup(spec.template)}",
                 confirm_text="Run",
                 cancel_text="Cancel",
                 action="run_custom_command",
@@ -2540,7 +2546,8 @@ class YouTubeRangerApp(App):
         try:
             runs = resolve_commands(spec, videos, interactive=True)
         except ValueError as e:
-            self._notify_status(f"Command '{spec.name}': {e}", error=True)
+            self._notify_status(
+                f"Command '{escape_markup(spec.name)}': {escape_markup(str(e))}", error=True)
             return
         exit_codes: List[int] = []
         try:
@@ -2551,7 +2558,8 @@ class YouTubeRangerApp(App):
                     )
         except Exception as e:
             logger.error(f"Custom command '{spec.name}' failed: {e}")
-            self._notify_status(f"Command '{spec.name}' error: {e}", error=True)
+            self._notify_status(
+                f"Command '{escape_markup(spec.name)}' error: {escape_markup(str(e))}", error=True)
             return
         finally:
             # Redraw the TUI after the external program(s) return.
@@ -2559,11 +2567,12 @@ class YouTubeRangerApp(App):
 
         failures = [rc for rc in exit_codes if rc != 0]
         if not failures:
-            self._notify_status(f"'{spec.name}' finished ({len(videos)} video(s))")
+            self._notify_status(f"'{escape_markup(spec.name)}' finished ({len(videos)} video(s))")
         else:
             # Denominator is invocation count (batch = 1 run over N videos).
             self._notify_status(
-                f"'{spec.name}': {len(failures)} of {len(runs)} run(s) exited non-zero", error=True
+                f"'{escape_markup(spec.name)}': {len(failures)} of {len(runs)} run(s) exited non-zero",
+                error=True,
             )
 
     def handle_set_command(self, args: List[str]) -> None:
@@ -2636,7 +2645,7 @@ class YouTubeRangerApp(App):
                 self._check_colorscheme(value)
         except settable.SettingError as e:
             prefix = "Not set: " if len(args) > 1 else ""
-            self._notify_status(f"{prefix}{e}".replace("[", "\\["), error=True)
+            self._notify_status(escape_markup(f"{prefix}{e}"), error=True)
             return
 
         settable.set_value(self.settings, key, value)
@@ -2652,14 +2661,14 @@ class YouTubeRangerApp(App):
         except Exception as e:
             logger.error(f"Failed to persist {key}: {e}")
             self._notify_status(
-                f"Set {shown} in memory ({when}), but failed to save: {e}".replace("[", "\\["),
+                escape_markup(f"Set {shown} in memory ({when}), but failed to save: {e}"),
                 error=True,
             )
             return
         msg = f"Set {shown}: {when}; saved to config.yaml"
         if note := settable.env_note(key):
             msg += f" (but {note})"
-        self._notify_status(msg.replace("[", "\\["))
+        self._notify_status(escape_markup(msg))
 
     def _check_colorscheme(self, name: str) -> None:
         """Refuse a theme Textual does not have, rather than set a no-op."""
@@ -2682,7 +2691,7 @@ class YouTubeRangerApp(App):
             if note := settable.env_note(key):
                 line += f"  ({note})"
             lines.append(line)
-        self.notify("\n".join(lines).replace("[", "\\["), timeout=15)
+        self.notify(escape_markup("\n".join(lines)), timeout=15)
 
     async def grep_transcripts(self, query: str) -> None:
         """`:grep <text>`: search all cached transcripts and list the hits in one toast."""
@@ -2698,10 +2707,9 @@ class YouTubeRangerApp(App):
                                 error=True)
             return
         # One toast line per hit: newlines inside a caption are flattened. Toasts parse
-        # markup, so every '[' in transcript text and titles is escaped: escape_markup
-        # skips tags that start with a capital, and Textual drops '[Music]'.
+        # markup, so every '[' in transcript text and titles is escaped (escape_markup).
         def literal(text: str) -> str:
-            return " ".join(text.split()).replace("[", "\\[")
+            return escape_markup(" ".join(text.split()))
 
         lines = []
         for hit in found["hits"]:
@@ -2795,7 +2803,7 @@ class YouTubeRangerApp(App):
 
         except Exception as e:
             logger.error(f"Error during bulk edit: {e}")
-            self.notify(f"Bulk edit failed: {e}", severity="error")
+            self.notify(f"Bulk edit failed: {escape_markup(str(e))}", severity="error")
 
     async def on_bulk_edit_confirmed(self, message: BulkEditConfirmed) -> None:
         """Handle bulk edit confirmation."""
@@ -2846,7 +2854,7 @@ class YouTubeRangerApp(App):
 
         except Exception as e:
             logger.error(f"Error applying bulk edit: {e}")
-            self.notify(f"Bulk edit failed: {e}", severity="error")
+            self.notify(f"Bulk edit failed: {escape_markup(str(e))}", severity="error")
 
     def on_bulk_edit_cancelled(self, message: BulkEditCancelled) -> None:
         """Handle bulk edit cancellation."""
@@ -2868,10 +2876,16 @@ class YouTubeRangerApp(App):
             details = "This will permanently remove them from the playlist."
         elif 0 <= video_column.selected_index < len(video_column.videos):
             videos_to_delete = [video_column.videos[video_column.selected_index]]
-            message = f"Delete '{videos_to_delete[0].title}'?"
+            message = f"Delete '{escape_markup(videos_to_delete[0].title)}'?"
             details = "This will permanently remove it from the playlist."
         else:
             self.notify("No video selected", severity="warning")
+            return
+
+        # ui.confirm_delete: false skips the dialog. `u` undoes a video delete; gd (no undo)
+        # always asks.
+        if not self.settings.ui.confirm_delete:
+            await self.execute_delete_videos(videos_to_delete)
             return
         
         # Show confirmation dialog
@@ -2897,13 +2911,14 @@ class YouTubeRangerApp(App):
         
         # Check if it's a special playlist that can't be deleted
         if self.current_playlist.is_special:
-            self.notify(f"Cannot delete special playlist '{self.current_playlist.title}'", severity="error")
+            self.notify(f"Cannot delete special playlist "
+                        f"'{escape_markup(self.current_playlist.title)}'", severity="error")
             return
         
         # Get video count for warning
         video_count = len(self.current_videos) if self.current_videos else 0
         
-        message = f"Delete playlist '{self.current_playlist.title}'?"
+        message = f"Delete playlist '{escape_markup(self.current_playlist.title)}'?"
         if video_count > 0:
             details = f"WARNING: This playlist contains {video_count} videos. Deletion cannot be undone!"
         else:
@@ -2999,7 +3014,7 @@ class YouTubeRangerApp(App):
                 
         except Exception as e:
             logger.error(f"Error deleting videos: {e}")
-            self.notify(f"Delete failed: {e}", severity="error")
+            self.notify(f"Delete failed: {escape_markup(str(e))}", severity="error")
     
     async def sort_videos(self, field: str, reverse: bool = False) -> None:
         """Sort videos in the current playlist.
@@ -3055,7 +3070,7 @@ class YouTubeRangerApp(App):
                 sorted_videos = sorted(videos, key=lambda v: v.position, reverse=reverse)
                 sort_desc = f"position ({'reverse' if reverse else 'original'})"
             else:
-                self.notify(f"Unknown sort field: {field}", severity="error")
+                self.notify(f"Unknown sort field: {escape_markup(field)}", severity="error")
                 self.notify("Valid fields: title, date, views, duration, position", severity="info")
                 return
             
@@ -3075,7 +3090,7 @@ class YouTubeRangerApp(App):
                 
         except Exception as e:
             logger.error(f"Error sorting videos: {e}")
-            self.notify(f"Sort failed: {e}", severity="error")
+            self.notify(f"Sort failed: {escape_markup(str(e))}", severity="error")
     
     async def execute_delete_playlist(self) -> None:
         """Execute the actual playlist deletion."""
@@ -3099,7 +3114,7 @@ class YouTubeRangerApp(App):
                 )
                 logger.info(f"Deleted playlist: {playlist_title}")
             
-            self.notify(f"Deleted playlist: {playlist_title}", timeout=3)
+            self.notify(f"Deleted playlist: {escape_markup(playlist_title)}", timeout=3)
             
             # Log the deletion
             if self.command_logger:
@@ -3127,7 +3142,7 @@ class YouTubeRangerApp(App):
                         
         except Exception as e:
             logger.error(f"Error deleting playlist: {e}")
-            self.notify(f"Delete failed: {e}", severity="error")
+            self.notify(f"Delete failed: {escape_markup(str(e))}", severity="error")
     
     async def show_statistics(self, args: List[str]) -> None:
         """Show statistics for current playlist or all playlists.
@@ -3161,7 +3176,7 @@ class YouTubeRangerApp(App):
         formatted_stats = analyzer.format_stats(stats, detailed=detailed)
         
         # Use notify with longer timeout for stats
-        self.notify(formatted_stats, timeout=30)
+        self.notify(escape_markup(formatted_stats), timeout=30)
     
     async def find_duplicates(self, args: List[str]) -> None:
         """Find duplicate videos in current playlist or across all playlists.
@@ -3199,7 +3214,7 @@ class YouTubeRangerApp(App):
             # Find cross-playlist duplicates
             duplicates = detector.find_duplicates_across(all_playlist_videos)
             formatted = detector.format_duplicates(duplicates)
-            self.notify(formatted, timeout=30)
+            self.notify(escape_markup(formatted), timeout=30)
             
         else:
             # Find duplicates in current playlist
@@ -3212,4 +3227,4 @@ class YouTubeRangerApp(App):
             
             # Format and display
             formatted = detector.format_duplicates(duplicates)
-            self.notify(formatted, timeout=20)
+            self.notify(escape_markup(formatted), timeout=20)

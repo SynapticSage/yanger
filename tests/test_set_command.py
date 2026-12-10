@@ -37,19 +37,17 @@ def _leaf_keys(obj, prefix=""):
 
 # ----- the registry matches the dataclasses ------------------------------------------
 
-def test_every_setting_is_classified_settable_or_unused():
-    leaves = {k for k in _leaf_keys(Settings())
-              if not k.startswith("keybindings.") and k != "commands"}
-    assert leaves == set(settable.SETTABLE) | settable.UNUSED
-    assert not set(settable.SETTABLE) & settable.UNUSED
+def test_every_setting_is_settable():
+    leaves = {k for k in _leaf_keys(Settings()) if k != "commands"}
+    assert leaves == set(settable.SETTABLE)
 
 
 # ----- keys and values --------------------------------------------------------------
 
-def test_resolve_key_alias_unused_and_unknown():
+def test_resolve_key_alias_removed_and_unknown():
     assert settable.resolve_key("Transcript_Command") == "transcripts.transcript_command"
-    with pytest.raises(settable.SettingError, match="nothing in yanger reads ui.confirm_delete"):
-        settable.resolve_key("ui.confirm_delete")
+    with pytest.raises(settable.SettingError, match="ui.show_hidden was removed"):
+        settable.resolve_key("ui.show_hidden")
     with pytest.raises(settable.SettingError, match="unknown setting 'ui.nope'; sections: "):
         settable.resolve_key("ui.nope")
 
@@ -143,7 +141,7 @@ def test_set_next_start_key_says_so(tmp_path):
 
 
 @pytest.mark.parametrize("args,message", [
-    (["ui.confirm_delete", "false"], "Not set: nothing in yanger reads ui.confirm_delete"),
+    (["ui.show_hidden", "false"], "Not set: ui.show_hidden was removed"),
     (["transcripts.auto_fetch", "maybe"], "Not set: transcripts.auto_fetch takes true or false"),
     (["ui.colorscheme", "nrod"], "Not set: no theme 'nrod'; available: default, nord"),
 ])

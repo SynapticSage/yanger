@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from yanger.models import Video, Playlist, PrivacyStatus
 from yanger.cache import PersistentCache
-from yanger.config.settings import Settings, TranscriptSettings
+from yanger.config.settings import CacheSettings, Settings, TranscriptSettings
 
 
 @pytest.fixture
@@ -171,8 +171,6 @@ def transcript_settings():
     return TranscriptSettings(
         enabled=True,
         auto_fetch=False,
-        store_in_db=True,
-        store_compressed=True,
         export_directory=None,
         export_txt=True,
         export_json=True,
@@ -227,6 +225,22 @@ def fake_api_client():
 
 
 @pytest.fixture(autouse=True)
+def hermetic_cache_config(monkeypatch, tmp_path_factory):
+    """Keep every test off the developer's own config and cache. A bare PersistentCache()
+    takes ttl_days / auto_cleanup / directory from config.yaml (roadmap 1.7) and opens cache.db
+    at $YANGER_CACHE_DIR, else cache.directory, else ~/.cache/yanger. This pins two things:
+    - configured_cache_settings returns the built-in CacheSettings(), so no test reads
+      ~/.config/yanger/config.yaml (tests/test_dead_config.py restores the real resolver);
+    - $YANGER_CACHE_DIR names a fresh per-test temp folder, so a bare PersistentCache()
+      never opens, migrates or cleans ~/.cache/yanger/cache.db. A test that sets or deletes
+      YANGER_CACHE_DIR itself overrides this (tests/test_paths.py does, to test the resolver).
+    """
+    monkeypatch.setattr("yanger.config.settings.configured_cache_settings",
+                        lambda config_dir=None: CacheSettings())
+    monkeypatch.setenv("YANGER_CACHE_DIR", str(tmp_path_factory.mktemp("yanger-cache")))
+
+
+@pytest.fixture(autouse=True)
 def paused(monkeypatch):
     """batch_fetch_transcripts' gaps between fetches are recorded here, never slept, so no
     test waits on the default 8-40 s pacing. A test asks for `paused` to read them."""
@@ -238,3 +252,12 @@ def paused(monkeypatch):
 
     monkeypatch.setattr("yanger.app._pace_sleep", _async_pause, raising=False)
     return record
+
+
+@pytest.fixture(autouse=True)
+def hermetic_xdg(monkeypatch):
+    """No test sees the developer's XDG_*_HOME, and config.paths' once-per-process legacy
+    notes start empty in every test (roadmap 3.3)."""
+    for var in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr("yanger.config.paths._notes", [])

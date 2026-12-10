@@ -132,7 +132,7 @@ quit: "Q"                    # a single-key Textual binding (also help, command_
 - A listed action's keys **replace** its defaults. You cannot unbind an action.
 - Startup never fails on a bad entry. yanger shows a warning and that action keeps its defaults. Bad entries include an unknown action or key (such as `"dd"` for `"d d"`), a reserved key (`tab`, `ctrl+c`, `ctrl+p`, `ctrl+q`), a key most terminals send as another key (`ctrl+i` is tab, `ctrl+m` is enter, `ctrl+h` is backspace), or two actions on the same keys.
 - You cannot change the sort-menu keys after `o`, the keys inside dialogs, or the help screen's keys. If you move navigation off the arrow keys, the arrows still scroll the column without moving the selection.
-- yanger does not read the `keybindings:` section of `config.yaml`.
+- The `keybindings:` section of `config.yaml` was removed; yanger warns at startup while one is still there.
 
 ## 💬 Command Mode
 
@@ -170,14 +170,18 @@ start, or when the MCP server restarts). Passwords are masked when shown.
 :set ui.colorscheme nord              " any Textual theme; applies at once
 ```
 
-Some keys in the file below are not read by yanger yet (for example `cache.ttl_days` and
-`transcripts.store_in_db`); `:set` refuses those rather than pretend to change them.
+Settings that nothing read were removed (for example `ui.show_hidden`,
+`transcripts.store_in_db` and the `keybindings:` section). If your `config.yaml` still sets
+one, yanger shows one warning at startup naming each, and `:set` refuses them.
 
 ```yaml
+ui:
+  confirm_delete: true               # dD asks first (u undoes it); gd always asks
+
 cache:
-  enabled: true
-  ttl_days: 7                        # Cache duration
-  auto_cleanup: true
+  # directory: ""                    # $YANGER_CACHE_DIR > cache.directory > ~/.cache/yanger
+  ttl_days: 7                        # Playlists older than this are refetched
+  auto_cleanup: true                 # Drop expired playlists when the cache opens
   show_all_virtual_playlists: false  # Show only Watch Later/History
   auto_fetch_metadata: true          # Auto-fetch missing titles
   auto_fetch_batch_size: 20
@@ -185,8 +189,6 @@ cache:
 transcripts:
   enabled: true
   auto_fetch: false                  # Auto-fetch on navigation
-  store_in_db: true                  # Cache in SQLite
-  store_compressed: true             # Compress with gzip (~70% smaller)
   export_directory: ~/.cache/yanger/transcripts
   export_txt: true
   export_json: true
@@ -261,7 +263,7 @@ marked videos, asks before a large selection, and fills in `{title}`. The MCP to
 - **Normal navigation**: Uses cache (no API calls)
 - **Ctrl+R**: Refreshes current view only
 - **Ctrl+Shift+R**: Clears cache and refreshes all
-- **Location**: `~/.cache/yanger/cache.db`
+- **Location**: `~/.cache/yanger/cache.db` (or `$YANGER_CACHE_DIR`, else `cache.directory` in config.yaml)
 - **Benefits**: Instant startup, offline browsing, 95% reduction in API usage
 
 ## 📜 Advanced Features
@@ -508,8 +510,9 @@ yanger sync --merge                # merge into existing cache instead of replac
 yanger sync --resume               # import the finished export; never re-submits
 ```
 
-Defaults: Chrome profile at `~/.yanger/chrome-profile`, downloads at
-`~/.yanger/takeout-downloads` (override with `--profile-dir` / `--download-dir`). If the
+Defaults: `chrome-profile` and `takeout-downloads` in the state folder,
+`$XDG_STATE_HOME/yanger` or `~/.local/state/yanger`, or `~/.yanger` if it already holds them
+(override with `--profile-dir` / `--download-dir`). yanger never moves that folder. If the
 export email/zip is slow, finish later with `yanger sync --resume`: it imports a zip already
 in the download dir (after asking) or waits for one without re-submitting.
 

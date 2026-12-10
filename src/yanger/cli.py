@@ -26,6 +26,7 @@ from . import __version__
 from .auth import YouTubeAuth, resolve_token_file, config_dir
 from .api_client import YouTubeAPIClient
 from .cache import PersistentCache, default_cache_dir
+from .config import paths
 from .takeout import TakeoutParser
 from .export import PlaylistExporter
 from . import table_views as tv
@@ -118,10 +119,12 @@ def run(ctx: click.Context, no_cache: bool, log: Optional[str], log_level: str):
 @cli.command()
 @click.option('--client-secrets', type=click.Path(),
               default=None,
-              help='Path to OAuth2 client secrets file (default: ~/.config/yanger/client_secret.json)')
+              help='Path to OAuth2 client secrets file (default: client_secret.json in '
+                   '~/.config/yanger, or $XDG_CONFIG_HOME/yanger if set)')
 @click.option('--token-file', type=click.Path(),
               default=None,
-              help='Path to store authentication token (default: ~/.config/yanger/token.json)')
+              help='Path to store authentication token (default: token.json in '
+                   '~/.config/yanger, or $XDG_CONFIG_HOME/yanger if set)')
 def auth(client_secrets: str, token_file: str):
     """Setup or test YouTube API authentication."""
     console.print("[yellow]YouTube API Authentication Setup[/yellow]\n")
@@ -161,7 +164,9 @@ def auth(client_secrets: str, token_file: str):
         console.print("1. Go to https://console.cloud.google.com/")
         console.print("2. Create a project and enable YouTube Data API v3")
         console.print("3. Create OAuth 2.0 credentials (Desktop type)")
-        console.print("4. Download and save as: ~/.config/yanger/client_secret.json")
+        from rich.markup import escape
+        console.print("4. Download and save as: "
+                      f"{escape(str(config_dir() / 'client_secret.json'))}")
         console.print("   (a ./config/client_secret.json in the repo also works)")
         sys.exit(1)
     except Exception as e:
@@ -178,13 +183,20 @@ def auth(client_secrets: str, token_file: str):
 def reset(reset_token: bool, reset_cache: bool, reset_config: bool, yes: bool):
     """Reset various application data.
 
-    Targets the REAL paths yanger uses: the token via the shared resolver, the cache
-    at ~/.cache/yanger, and the user config at ~/.config/yanger/config.yaml. Each
-    destructive action prompts for confirmation unless --yes is given.
+    Targets the REAL paths yanger uses, all resolved by config.paths: the token via the
+    shared resolver, the cache directory default_cache_dir() resolves ($YANGER_CACHE_DIR,
+    else config.yaml's cache.directory, else $XDG_CACHE_HOME/yanger or ~/.cache/yanger), and
+    config.yaml in the config folder ($XDG_CONFIG_HOME/yanger or ~/.config/yanger). A legacy
+    folder still in use is logged as a note. Each destructive action prompts for confirmation
+    unless --yes is given. The cache reset deletes only cache.db and its -wal/-shm/-journal
+    files, never the folder's other contents, since cache.directory can name a shared folder.
     """
     if not any([reset_token, reset_cache, reset_config]):
         console.print("Nothing to reset. Use --help to see options.")
         return
+    # With both an XDG and a legacy folder in use, deleting the XDG markers hands resolution
+    # back to the legacy folder and its stale files: compare before and after, and say so.
+    roots_before = {"cache": default_cache_dir(), "config": config_dir()}
 
     if reset_token:
         # Use the shared resolver so we remove the token that auth/mcp actually use.
@@ -200,16 +212,29 @@ def reset(reset_token: bool, reset_cache: bool, reset_config: bool, yes: bool):
         # default_cache_dir() is the same resolver PersistentCache uses, so this can
         # never target a stale path (previously removed a nonexistent ./.yanger_cache).
         cache_dir = default_cache_dir()
-        if cache_dir.exists():
-            if yes or click.confirm(f"Delete offline cache ({cache_dir})? This cannot be undone."):
-                import shutil
-                shutil.rmtree(cache_dir)
-                console.print(f"[green]✓[/green] Cleared cache directory ({cache_dir})")
-        else:
-            console.print(f"No cache directory found ({cache_dir})")
+        # cache.directory can name a shared folder, and cache.db there proves nothing about
+        # the rest of it: delete only the files yanger writes, never the folder's contents.
+        from rich.markup import escape
+        db_files = [cache_dir / f"cache.db{suffix}" for suffix in ("", "-wal", "-shm", "-journal")]
+        if not (cache_dir / "cache.db").exists():
+            console.print(f"No cache directory found ({escape(str(cache_dir))})" if not cache_dir.exists()
+                          else f"No cache.db in {escape(str(cache_dir))}; nothing to delete")
+        elif yes or click.confirm(f"Delete offline cache ({cache_dir / 'cache.db'})? "
+                                  "This cannot be undone."):
+            for path in db_files:
+                path.unlink(missing_ok=True)
+            others = sorted(p.name for p in cache_dir.iterdir())
+            if others:
+                console.print(f"[green]✓[/green] Deleted the cache in {escape(str(cache_dir))}; "
+                              f"left {len(others)} other entr{'y' if len(others) == 1 else 'ies'} "
+                              f"there, not yanger's cache: {escape(', '.join(others[:5]))}"
+                              f"{', ...' if len(others) > 5 else ''}")
+            else:
+                cache_dir.rmdir()
+                console.print(f"[green]✓[/green] Cleared cache directory ({escape(str(cache_dir))})")
 
     if reset_config:
-        # The real user config is ~/.config/yanger/config.yaml (settings.py), not the
+        # The real user config is config.yaml in paths.config_dir() (settings.py), not the
         # repo-relative config/*.yaml the old code targeted.
         config_file = config_dir() / "config.yaml"
         if config_file.exists():
@@ -218,6 +243,13 @@ def reset(reset_token: bool, reset_cache: bool, reset_config: bool, yes: bool):
                 console.print(f"[green]✓[/green] Removed {config_file}")
         else:
             console.print(f"No user config found ({config_file})")
+
+    from rich.markup import escape
+    roots_after = {"cache": default_cache_dir(), "config": config_dir()}
+    for kind, before in roots_before.items():
+        if roots_after[kind] != before:
+            console.print(f"[yellow]Warning:[/yellow] yanger now reads its {kind} from "
+                          f"{escape(str(roots_after[kind]))}, not {escape(str(before))}")
 
 
 @cli.command()
@@ -655,13 +687,24 @@ def _home_downloads_export_zips() -> List[Path]:
     return _export_parts(max(zips, key=lambda p: p.stat().st_mtime))
 
 
+def _sync_dirs(profile_dir: Optional[str], download_dir: Optional[str]):
+    """sync's Chrome profile and download folders: the options, else under the state dir."""
+    if profile_dir and download_dir:
+        return Path(profile_dir), Path(download_dir)
+    state = paths.state_dir()
+    return (Path(profile_dir) if profile_dir else state / "chrome-profile",
+            Path(download_dir) if download_dir else state / "takeout-downloads")
+
+
 @cli.command()
 @click.option('--debug-port', default=9222, show_default=True,
               help='Chrome remote-debugging port to attach to.')
 @click.option('--profile-dir', type=click.Path(), default=None,
-              help='Dedicated Chrome profile (default: ~/.yanger/chrome-profile).')
+              help='Dedicated Chrome profile (default: chrome-profile in the state folder, '
+                   '$XDG_STATE_HOME/yanger or ~/.local/state/yanger, or ~/.yanger if '
+                   'it already holds yanger\'s files).')
 @click.option('--download-dir', type=click.Path(), default=None,
-              help='Where Takeout zips land (default: ~/.yanger/takeout-downloads).')
+              help='Where Takeout zips land (default: takeout-downloads in the state folder).')
 @click.option('--start-chrome/--no-start-chrome', default=True,
               help='Launch Chrome with the debug port if not already running.')
 @click.option('--wait-minutes', default=120, show_default=True,
@@ -691,8 +734,7 @@ def sync(ctx, debug_port, profile_dir, download_dir, start_chrome,
     if verbose:
         setup_logging(verbose=True)
 
-    profile = Path(profile_dir) if profile_dir else Path.home() / ".yanger" / "chrome-profile"
-    downloads = Path(download_dir) if download_dir else Path.home() / ".yanger" / "takeout-downloads"
+    profile, downloads = _sync_dirs(profile_dir, download_dir)
     downloads.mkdir(parents=True, exist_ok=True)
 
     console.print("[bold cyan]YouTube Data Sync[/bold cyan]")
@@ -1115,8 +1157,9 @@ def import_transcripts(data_dir: Path, overwrite: bool):
 
     Reads DATA_DIR/manifest.jsonl and DATA_DIR/transcripts/<id>.json, as written by
     scripts/daily-transcripts/export_new.py, and writes each transcript plus its
-    full-text index into the cache ($YANGER_CACHE_DIR or ~/.cache/yanger). Each row's
-    source ('api' / 'yt-dlp', or null when it was not recorded) is kept.
+    full-text index into the cache (default_cache_dir(): $YANGER_CACHE_DIR, else
+    config.yaml's cache.directory, else paths.cache_root()). Each row's source
+    ('api' / 'yt-dlp', or null when it was not recorded) is kept.
     Exits 1 if any row conflicts, any file or manifest line is missing or damaged, or a
     transcripts/*.json is not in the manifest; every valid row is still imported.
     """
@@ -1496,6 +1539,11 @@ def mcp(verbose):
             }
         }
     """
+    # The cli group logs through the stdout console, and stdout is the JSON-RPC channel
+    # here: a config or path note there would corrupt it. Send log lines to stderr.
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, RichHandler):
+            handler.console = Console(stderr=True)
     try:
         from .mcp_server import main as mcp_main, MCP_AVAILABLE
 
