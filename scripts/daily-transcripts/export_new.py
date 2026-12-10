@@ -11,11 +11,20 @@ the transcript was cached by a yanger that did not record it, e.g. before roadma
 the last line counts those rows. `yanger import-transcripts <dir>` rebuilds cache rows from
 these files.
 
+An existing <video_id>.json that no longer matches the cache ('stale_file', e.g. the
+transcript was re-fetched in the app) is rewritten from the cache, with its .txt (roadmap
+4.13); each rewritten id is printed, and so is `rewrote N stale transcripts ...` on every
+run that writes MANIFEST, even when N is 0: run.sh puts N in the Oxen commit message, and
+the old version stays in Oxen history.
+
 Exits 1 (naming each video) without touching MANIFEST if any export fails, if an
-existing <video_id>.json no longer matches the cache ('stale_file': it is never rewritten
-here; delete it and rerun) or if an OUT_DIR/*.json has no SUCCESS row in the cache
-('unlisted': the cache lost it), so run.sh never commits a silent gap, a shrunken
-manifest or one that contradicts its files.
+OUT_DIR/*.json has no SUCCESS row in the cache ('unlisted': the cache lost it) or if a
+listed file is missing, so run.sh never commits a silent gap, a shrunken manifest or one
+that contradicts its files. Such a run rewrites no stale file (it lists them as not
+rewritten), so its files still match the MANIFEST it leaves. A rewrite that fails, or
+whose file still differs from the cache afterwards (the cache changed during the run),
+also exits 1 with MANIFEST untouched, naming any stale file already rewritten: those no
+longer match the old MANIFEST until the next clean run.
 Warns (stderr, exit 0) about legacy rows: SUCCESS rows without JSON ('no_json', left out
 of the manifest) and rows whose JSON is not a transcript ('bad_json', listed but not
 searchable).
@@ -28,6 +37,10 @@ import sys
 from pathlib import Path
 
 from yanger.cache import PersistentCache
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def main(cache_db: Path, out_dir: Path, manifest: Path) -> int:
@@ -48,18 +61,17 @@ def main(cache_db: Path, out_dir: Path, manifest: Path) -> int:
 
     # Check the files against the rows before writing them as the manifest.
     rows, counts = cache.transcript_manifest_rows()
-    problems = []
+    problems, stale = [], []
     for r in rows:
         path = out_dir / f"{r['video_id']}.json"
         if not path.is_file():
             problems.append((r['video_id'], "missing_file"))
-        elif hashlib.sha256(path.read_bytes()).hexdigest() != r['transcript_sha256']:
-            problems.append((r['video_id'], "stale_file"))
+        elif _sha256(path) != r['transcript_sha256']:
+            stale.append(r)
     listed = {r['video_id'] for r in rows}
     problems += [(p.stem, "unlisted") for p in sorted(out_dir.glob("*.json"))
                  if p.stem not in listed]
     hints = {"missing_file": "",
-             "stale_file": " (delete each stale file and rerun to re-export it)",
              "unlisted": " (the cache lost these rows: restore it, or delete the files "
                          "to accept the loss)"}
     for video_id, kind in problems:
@@ -73,8 +85,41 @@ def main(cache_db: Path, out_dir: Path, manifest: Path) -> int:
         print("warning: " + ", ".join(f"{n} {k}" for k, n in warnings.items() if n),
               file=sys.stderr)
     if failed or problems:
+        # Rewrite nothing: the manifest left as it was must still match every file.
+        for r in stale:
+            print(f"  stale_file {r['video_id']}", file=sys.stderr)
+        if stale:
+            print(f"{len(stale)} stale_file: not rewritten because the run failed first "
+                  f"(rerun after fixing the problems above)", file=sys.stderr)
         print(f"manifest NOT written: {manifest} is left as it was", file=sys.stderr)
         return 1
+
+    # Rewrite every stale file from the cache (roadmap 4.13); try them all before failing.
+    rewrote, rewrite_failed = [], []
+    for r in stale:
+        video_id = r['video_id']
+        ok, error = cache.export_transcript(video_id, out_dir)
+        if not ok:
+            print(f"  FAILED to rewrite {video_id}: {error}", file=sys.stderr)
+            rewrite_failed.append(video_id)
+        elif _sha256(out_dir / f"{video_id}.json") != r['transcript_sha256']:
+            print(f"  stale_file {video_id} (rewritten, but still differs from the cache: "
+                  f"rerun)", file=sys.stderr)
+            rewrite_failed.append(video_id)
+        else:
+            print(f"  rewrote {video_id}")
+            rewrote.append(video_id)
+    if rewrite_failed:
+        print(f"{len(rewrite_failed)} stale_file could not be rewritten to match the cache",
+              file=sys.stderr)
+        if rewrote:
+            print(f"{len(rewrote)} stale_file rewritten before the run failed: "
+                  f"{' '.join(rewrote)} (they no longer match the manifest left as it was; "
+                  f"the next clean run lists them)", file=sys.stderr)
+        print(f"manifest NOT written: {manifest} is left as it was", file=sys.stderr)
+        return 1
+    print(f"rewrote {len(rewrote)} stale transcripts in {out_dir} "
+          f"(old versions stay in Oxen history)")
 
     manifest.parent.mkdir(parents=True, exist_ok=True)
     tmp = manifest.with_suffix(".jsonl.tmp")

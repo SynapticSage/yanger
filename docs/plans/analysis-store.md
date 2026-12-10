@@ -336,8 +336,8 @@ its own launchd job (Q10). Outline:
 - `DIR` is `data/analyses/`, a sibling of `data/transcripts/`, not inside it: both
   `export_new.py` and `import-transcripts` fail on any `transcripts/*.json` the manifest does
   not list (`unlisted`).
-- A file is rewritten when its row changed (new prompt, new transcript), unlike transcript
-  exports today (S33 proposes the same for those); Oxen keeps the old version. The command
+- A file is rewritten when its row changed (new prompt, new transcript), as transcript
+  exports are (roadmap 4.13); Oxen keeps the old version. The command
   prints `written W, unchanged U` and exits 1 naming any file it could not write.
 - Only the distill is exported (Q11); other analyses stay in the cache, and so in the committed
   `data/cache.db`.
