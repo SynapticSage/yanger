@@ -194,6 +194,14 @@ def _one_line(text: Any, limit: int = 120) -> str:
     flat = " ".join(str(text).split())
     return flat if len(flat) <= limit else flat[: limit - 3] + "..."
 
+
+def _videos_label(vs: List[Video]) -> str:
+    """'3 videos (id1, id2, id3)' for an undo/redo/discard prompt; at most 5 ids shown."""
+    n = len(vs)
+    shown = ", ".join(_one_line(v.id, 40) for v in vs[:5])
+    more = f" and {n - 5} more" if n > 5 else ""
+    return f"{n} video{'' if n == 1 else 's'} ({shown}{more})"
+
 # ----- Corpus tools (roadmap 4.9): reads of the cache's 4.2 views ----------------------------
 # Each function takes the cache db path, opens its own query-only connection, never writes and
 # never touches the network. They read view_videos / view_watches (so they agree with `yanger
@@ -1452,7 +1460,9 @@ class YangerMCPServer:
                                 "history WITHOUT changing anything on YouTube and with no quota "
                                 "cost. Use it when undo/redo of that entry keeps failing and "
                                 "blocks the older entries. Always asks the user to confirm and "
-                                "is refused when the client cannot ask.",
+                                "is refused when the client cannot ask. The result's "
+                                "`unfinished` names the videos a part-way undo/redo of the "
+                                "entry left half-done (e.g. in neither playlist), else null.",
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -2190,13 +2200,13 @@ class YangerMCPServer:
         """The confirm text for undoing/redoing `op`: what will happen, to which playlist and video
         ids, and the estimated quota. Every id/title is flattened (_one_line): titles are
         uploader-controlled and ids LLM-supplied."""
-        def videos(vs: List[Video]) -> str:
-            n = len(vs)
-            shown = ", ".join(_one_line(v.id, 40) for v in vs[:5])
-            more = f" and {n - 5} more" if n > 5 else ""
-            return f"{n} video{'' if n == 1 else 's'} ({shown}{more})"
-
+        videos = _videos_label
         verb = "Redo" if redo else "Undo"
+        # A retry after a part-way failure resumes (operation_history 2.11): quote only the
+        # API calls (50 units each) still to make, and say how far the earlier attempt got.
+        done, total = op.progress()
+        quota = 50 * (total - done)
+        resuming = f" (resuming: {done} of {total} API calls already done)" if done else ""
         if isinstance(op, CreatePlaylistOperation):
             label = f"'{_one_line(op.title)}'"
             if redo:
@@ -2210,25 +2220,43 @@ class YangerMCPServer:
             return (f"{verb}: rename playlist {_one_line(op.item_id)} from '{_one_line(frm)}' to "
                     f"'{_one_line(to)}'? Estimated quota: 51 units.")
         if isinstance(op, PasteOperation):
-            n = len(op.videos)
             tgt = _one_line(op.target_playlist_id)
             if op.is_cut:
                 src = _one_line(op.source_playlist_id)
                 action = (f"move {videos(op.videos)} from playlist {src} to playlist {tgt} again"
                           if redo else
                           f"move {videos(op.videos)} from playlist {tgt} back to playlist {src}")
-                quota = 100 * n
             else:
                 action = (f"add {videos(op.videos)} to playlist {tgt} again" if redo else
                           f"remove {videos(op.videos)} from playlist {tgt} (added earlier)")
-                quota = 50 * n
-            return f"{verb}: {action}? Estimated quota: {quota} units."
+            return f"{verb}: {action}{resuming}? Estimated quota: {quota} units."
         if isinstance(op, DeleteVideosOperation):
             pid = _one_line(op.playlist_id)
             action = (f"remove {videos(op.videos)} from playlist {pid} again" if redo else
                       f"re-add {videos(op.videos)} to playlist {pid} (removed earlier)")
-            return f"{verb}: {action}? Estimated quota: {50 * len(op.videos)} units."
+            return f"{verb}: {action}{resuming}? Estimated quota: {quota} units."
         return f"{verb}: {_one_line(str(op))}?"  # not recorded by MCP today; kept generic
+
+    @staticmethod
+    def _history_label(op: Operation) -> str:
+        """A history entry named by type, title and ids, as _history_prompt names it. Never
+        str(op): for a create that is the LLM-supplied playlist description (the dataclass's
+        `description` field overwrites Operation.description)."""
+        if isinstance(op, CreatePlaylistOperation):
+            return (f"create playlist '{_one_line(op.title)}' "
+                    f"({_one_line(op.created_playlist_id)})")
+        if isinstance(op, RenameOperation) and op.item_type == "playlist":
+            return (f"rename playlist {_one_line(op.item_id)} from '{_one_line(op.old_title)}' "
+                    f"to '{_one_line(op.new_title)}'")
+        if isinstance(op, PasteOperation):
+            tgt = _one_line(op.target_playlist_id)
+            if op.is_cut:
+                return (f"move {_videos_label(op.videos)} from playlist "
+                        f"{_one_line(op.source_playlist_id)} to playlist {tgt}")
+            return f"add {_videos_label(op.videos)} to playlist {tgt}"
+        if isinstance(op, DeleteVideosOperation):
+            return f"remove {_videos_label(op.videos)} from playlist {_one_line(op.playlist_id)}"
+        return _one_line(str(op))  # not recorded by MCP today; kept generic
 
     def _invalidate_after_history(self, op: Operation) -> None:
         if isinstance(op, PasteOperation):
@@ -2264,10 +2292,19 @@ class YangerMCPServer:
             return {"error": "confirmation_unavailable", "message": (
                 "Discarding a history entry needs the user's confirmation via MCP elicitation, "
                 "which this client does not support; nothing was changed.")}
+        label = self._history_label(op)
+        unfinished = op.unfinished()  # a part-way undo/redo: the only record of it goes too
+        left = (f" It was left at a {_one_line(unfinished, 400)}; discarding drops that record."
+                if unfinished else "")
+        newer = len(pending) - 1 if redo else 0
+        dependents = (
+            f" The {newer} newer redo entr{'y' if newer == 1 else 'ies'} below it were made after "
+            f"it and may depend on it (e.g. target a playlist it creates); their redo may then "
+            f"fail and need discarding too." if newer else "")
         refusal = await self._ask_to_confirm(ctx, (
-            f"Discard '{_one_line(str(op))}' from the {which} history WITHOUT changing YouTube? "
+            f"Discard '{label}' from the {which} history WITHOUT changing YouTube? "
             f"Whatever it (or a partly completed undo/redo of it) did stays as it is, and it can "
-            f"no longer be {'redone' if redo else 'undone'} here. No quota."))
+            f"no longer be {'redone' if redo else 'undone'} here.{left}{dependents} No quota."))
         if refusal is not None:
             return refusal
 
@@ -2279,7 +2316,8 @@ class YangerMCPServer:
             stack.discard(redo=redo)
         return {
             "success": True,
-            "discarded": _one_line(str(op)),
+            "discarded": label,
+            "unfinished": unfinished,  # None, or the part-way state with its video ids
             "can_undo": stack.can_undo(),
             "can_redo": stack.can_redo(),
         }

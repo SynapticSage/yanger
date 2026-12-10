@@ -56,14 +56,31 @@ class Operation(ABC):
         """
         pass
     
-    def remap_playlist_id(self, old: str, new: str) -> None:
+    def remap_playlist_id(self, old: str, new: str) -> bool:
         """Point this operation at playlist `new` wherever it names playlist `old`.
 
         Called by OperationStack.redo when a redone create minted a new id for a playlist this
         (newer) operation targets. Only playlist ids are rewritten: an operation that acts
         through playlist item ids minted in the old playlist still fails on redo (surfaced as a
         failed redo, which `OperationStack.discard` can drop).
+
+        Returns:
+            True if any id changed
         """
+        return False
+
+    def progress(self) -> tuple[int, int]:
+        """(API calls already done, API calls in all) for this op's next undo (if executed) or
+        redo (if not). A nonzero first value means a retry resumes a part-way undo/redo."""
+        return 0, 0
+
+    def unfinished(self) -> Optional[str]:
+        """What a part-way undo/redo of this op left half-done, naming the video ids, or None.
+
+        Discarding the op drops the only record of this, so OperationStack.discard logs it and
+        the MCP discard_history_entry tool shows and returns it.
+        """
+        return None
 
     def __str__(self) -> str:
         """String representation of the operation."""
@@ -72,6 +89,12 @@ class Operation(ABC):
 
 def _swap(value: Optional[str], old: str, new: str) -> Optional[str]:
     return new if value == old else value
+
+
+def _part_way(phase: str, parts: List[tuple]) -> Optional[str]:
+    """'part-way <phase>: <label>: <ids>; ...' over the parts that name videos, or None."""
+    shown = [f"{label}: {', '.join(v.id for v in vs)}" for label, vs in parts if vs]
+    return f"part-way {phase}: " + "; ".join(shown) if shown else None
 
 
 @dataclass
@@ -180,9 +203,41 @@ class PasteOperation(Operation):
             logger.error(f"Failed to undo paste operation: {e}")
             return False
 
-    def remap_playlist_id(self, old: str, new: str) -> None:
+    def remap_playlist_id(self, old: str, new: str) -> bool:
+        before = (self.target_playlist_id, self.source_playlist_id)
         self.target_playlist_id = _swap(self.target_playlist_id, old, new)
         self.source_playlist_id = _swap(self.source_playlist_id, old, new)
+        return (self.target_playlist_id, self.source_playlist_id) != before
+
+    def _moves_source(self) -> bool:
+        return bool(self.is_cut and self.source_playlist_id)
+
+    def progress(self) -> tuple[int, int]:
+        n = len(self.videos)
+        total = 2 * n if self._moves_source() else n
+        if self.executed:  # next is undo: target removals, then source re-adds
+            return (n - len(self.added_item_ids)) + self._restored, total
+        return len(self.added_item_ids) + self._removed, total
+
+    def unfinished(self) -> Optional[str]:
+        tgt, src, vs = self.target_playlist_id, self.source_playlist_id, self.videos
+        if self.executed:  # a part-way undo
+            gone = len(vs) - len(self.added_item_ids)  # removed from the target so far
+            if self._moves_source():
+                return _part_way("undo", [
+                    (f"in neither {tgt} nor {src} (removed from {tgt}, not yet re-added to "
+                     f"{src})", vs[self._restored:gone]),
+                    (f"re-added to {src}", vs[:self._restored]),
+                    (f"still in {tgt}", vs[gone:]),
+                ]) if gone else None
+            return _part_way("undo", [(f"removed from {tgt}", vs[:gone]),
+                                      (f"still in {tgt}", vs[gone:])]) if gone else None
+        added = len(self.added_item_ids)  # a part-way redo
+        parts = [(f"added to {tgt} again", vs[:added])]
+        if self._moves_source():
+            parts += [(f"removed from {src} again", vs[:self._removed]),
+                      (f"in both {src} and {tgt}", vs[self._removed:added])]
+        return _part_way("redo", parts)
 
 
 @dataclass
@@ -297,10 +352,12 @@ class RenameOperation(Operation):
             logger.error(f"Failed to restore {self.item_type} name: {e}")
             return False
 
-    def remap_playlist_id(self, old: str, new: str) -> None:
+    def remap_playlist_id(self, old: str, new: str) -> bool:
+        before = (self.item_id, self.playlist_id)
         if self.item_type == "playlist":
             self.item_id = _swap(self.item_id, old, new)
         self.playlist_id = _swap(self.playlist_id, old, new)
+        return (self.item_id, self.playlist_id) != before
 
 
 class BulkEditOperation(Operation):
@@ -440,8 +497,14 @@ class BulkEditOperation(Operation):
 
         return True
 
-    def remap_playlist_id(self, old: str, new: str) -> None:
+    def remap_playlist_id(self, old: str, new: str) -> bool:
         # applied_moves/applied_reorders hold these same VideoMove/VideoReorder objects.
+        changed = (any(old in (m.source_playlist_id, m.target_playlist_id)
+                       for m in self.changes.moves)
+                   or any(r.playlist_id == old for r in self.changes.reorders)
+                   or any(pid == old for pairs in (self.changes.deletions,
+                                                   self.applied_deletions)
+                          for _, pid in pairs))
         for move in self.changes.moves:
             move.source_playlist_id = _swap(move.source_playlist_id, old, new)
             move.target_playlist_id = _swap(move.target_playlist_id, old, new)
@@ -449,6 +512,7 @@ class BulkEditOperation(Operation):
             reorder.playlist_id = _swap(reorder.playlist_id, old, new)
         for pairs in (self.changes.deletions, self.applied_deletions):
             pairs[:] = [(video, _swap(pid, old, new)) for video, pid in pairs]
+        return changed
 
 
 class DeleteVideosOperation(Operation):
@@ -541,8 +605,23 @@ class DeleteVideosOperation(Operation):
             logger.error(f"Failed to restore deleted videos: {e}")
             return False
 
-    def remap_playlist_id(self, old: str, new: str) -> None:
+    def remap_playlist_id(self, old: str, new: str) -> bool:
+        changed = self.playlist_id == old
         self.playlist_id = _swap(self.playlist_id, old, new)
+        return changed
+
+    def progress(self) -> tuple[int, int]:
+        return (self._restored if self.executed else self._removed), len(self.videos)
+
+    def unfinished(self) -> Optional[str]:
+        pid, vs = self.playlist_id, self.videos
+        if self.executed:  # a part-way undo
+            done = self._restored
+            return _part_way("undo", [(f"re-added to {pid}", vs[:done]),
+                                      (f"still removed from {pid}", vs[done:])]) if done else None
+        done = self._removed  # a part-way redo
+        return _part_way("redo", [(f"removed from {pid} again", vs[:done]),
+                                  (f"still in {pid}", vs[done:])]) if done else None
 
 
 class OperationStack:
@@ -644,10 +723,11 @@ class OperationStack:
             if old_playlist_id and new_playlist_id != old_playlist_id:
                 # Re-creating minted a new id. Every entry newer than the create is still on
                 # the redo stack (none older can name it): point them at the new playlist.
-                for later in self.redo_stack:
-                    later.remap_playlist_id(old_playlist_id, new_playlist_id)
+                changed = sum(later.remap_playlist_id(old_playlist_id, new_playlist_id)
+                              for later in self.redo_stack)
                 logger.info(f"Redone create moved playlist {old_playlist_id} -> "
-                            f"{new_playlist_id}; remapped {len(self.redo_stack)} redo entries")
+                            f"{new_playlist_id}; remapped {changed} of {len(self.redo_stack)} "
+                            f"redo entries")
             return operation
         else:
             # Failed to redo, put it back
@@ -658,7 +738,8 @@ class OperationStack:
         """Drop the top entry of the undo (or redo) stack WITHOUT touching YouTube.
 
         For an entry whose undo/redo always fails and so blocks every older entry. Whatever
-        the operation (or a part-way undo/redo of it) did stays as it is.
+        the operation (or a part-way undo/redo of it) did stays as it is; a part-way state
+        (Operation.unfinished, naming the video ids) is logged here at warning level.
 
         Returns:
             The discarded operation, or None if that stack is empty
@@ -667,8 +748,10 @@ class OperationStack:
         if not stack:
             return None
         operation = stack.pop()
+        unfinished = operation.unfinished()
         logger.warning(f"Discarded from the {'redo' if redo else 'undo'} history "
-                       f"without changing YouTube: {operation}")
+                       f"without changing YouTube: {operation}"
+                       + (f"; it was left at a {unfinished}" if unfinished else ""))
         return operation
 
     def can_undo(self) -> bool:

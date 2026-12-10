@@ -623,6 +623,7 @@ async def connect_yanger():
 | `move_video` | Move video between playlists |
 | `copy_videos` | Copy videos to another playlist |
 | `undo` / `redo` | Undo or redo this MCP session's create/rename playlist and add/remove/move/copy changes (asks you first) |
+| `discard_history_entry` | Drop the top undo (or redo) entry without changing YouTube, when its undo/redo keeps failing and blocks older entries; names any videos a part-way undo/redo left half-done (asks you first) |
 | `search_videos` | Search across all playlists |
 | `get_transcript` | Fetch video transcript |
 | `search_transcripts` | Search within transcripts |

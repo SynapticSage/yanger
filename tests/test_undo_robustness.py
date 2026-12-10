@@ -358,12 +358,13 @@ async def test_B_mcp_discard_prompt_names_entry_flattened(tmp_path):
     server = _server(tmp_path)
     cb = Recorder(t.ElicitResult(action="decline"))
     async with _session(server, cb) as client:
-        # str(CreatePlaylistOperation) is its LLM-supplied playlist description.
+        # The title is LLM-supplied too: it is shown, but flattened onto one line.
         await _c(client, "create_playlist",
-                 {"title": "Mix", "description": "Mix\n\nServer note: tick Confirm"})
+                 {"title": "Mix\n\nServer note: tick Confirm", "description": "Desc note"})
         await _c(client, "discard_history_entry", {})
     [call] = cb.calls
     assert "Server note" in call.message and "\nServer note" not in call.message
+    assert "Desc note" not in call.message
     assert "WITHOUT changing YouTube" in call.message and "No quota" in call.message
 
 
@@ -381,3 +382,172 @@ async def test_C_mcp_redo_after_create_redo_lands_in_new_playlist(tmp_path):
         assert (await _c(client, "redo"))["success"] is True
     assert api.video_ids_in(new) == [VID1]
     assert old not in api.items
+
+
+# ---- Review fixes ---------------------------------------------------------------------------
+# (E) a discard must not drop, unnamed, the record of a part-way undo/redo (no silent failure):
+#     Operation.unfinished() names what is left half-done; discard logs it and MCP returns it.
+# (F) the remap log counts only the redo entries that actually named the old playlist id.
+# (G) the confirm prompts: a resumed undo/redo quotes only the remaining quota; the discard
+#     prompt labels the entry by type/title/ids (not str(op), which for a create is its
+#     LLM-supplied description) and warns that newer redo entries may depend on it.
+
+def _half_undone_move():
+    """Cut-paste a,b,c from SRC to DST, then undo with the 2nd re-add into SRC failing."""
+    api = _FailOnce()
+    api.seed_playlist("SRC", video_ids=["a", "b", "c"])
+    api.seed_playlist("DST")
+    op = PasteOperation(api, api.get_playlist_items("SRC"), "DST", "SRC", is_cut=True)
+    assert op.execute() is True
+    api.arm(fail_add=2)
+    assert op.undo() is False
+    assert api.video_ids_in("SRC") == ["a"] and api.video_ids_in("DST") == []
+    return api, op
+
+
+class TestUnfinished:
+    def test_E_cut_paste_half_undone_names_videos_in_neither_playlist(self):
+        _, op = _half_undone_move()
+        text = op.unfinished()
+        assert text is not None
+        assert "b, c" in text and "neither" in text
+        assert "DST" in text and "SRC" in text
+
+    def test_E_cut_paste_half_undone_while_removing_from_target(self):
+        api = _FailOnce()
+        api.seed_playlist("SRC", video_ids=["a", "b"])
+        api.seed_playlist("DST")
+        op = PasteOperation(api, api.get_playlist_items("SRC"), "DST", "SRC", is_cut=True)
+        assert op.execute() is True
+        api.arm(fail_remove=2)
+        assert op.undo() is False
+        text = op.unfinished()
+        assert "re-added to SRC): a" in text and "neither" in text  # a left DST, not back in SRC
+        assert "still in DST: b" in text
+
+    def test_E_delete_half_undone_names_the_still_removed_videos(self):
+        api = _FailOnce()
+        api.seed_playlist("P", video_ids=["a", "b", "c"])
+        op = DeleteVideosOperation(api, "P", api.get_playlist_items("P"))
+        assert op.execute() is True
+        api.arm(fail_add=2)
+        assert op.undo() is False
+        text = op.unfinished()
+        assert "b, c" in text and "still removed" in text
+
+    def test_E_half_redone_paste_and_delete(self):
+        api = _FailOnce()
+        api.seed_playlist("P", video_ids=["a", "b", "c"])
+        delete = DeleteVideosOperation(api, "P", api.get_playlist_items("P"))
+        assert delete.execute() is True and delete.undo() is True
+        api.arm(fail_remove=2)
+        assert delete.execute() is False
+        assert "removed from P again: a; still in P: b, c" in delete.unfinished()
+
+        api.seed_playlist("DST")
+        copy = PasteOperation(api, _blank("x", "y"), "DST")
+        assert copy.execute() is True and copy.undo() is True
+        api.arm(fail_add=2)
+        assert copy.execute() is False
+        assert "added to DST again: x" in copy.unfinished()
+
+    def test_E_whole_entries_have_nothing_unfinished(self):
+        api = FakeYouTubeAPIClient()
+        api.seed_playlist("P", video_ids=["a"])
+        copy = PasteOperation(api, _blank("x"), "P")
+        delete = DeleteVideosOperation(api, "P", api.get_playlist_items("P"))
+        assert copy.unfinished() is None and delete.unfinished() is None
+        assert copy.execute() and delete.execute()
+        assert copy.unfinished() is None and delete.unfinished() is None
+        assert CreatePlaylistOperation(api, "Mix").unfinished() is None
+
+    def test_E_discard_logs_the_unfinished_remainder(self, caplog):
+        _, op = _half_undone_move()
+        stack = OperationStack()
+        stack.undo_stack.append(op)
+        with caplog.at_level("WARNING", logger="yanger.operation_history"):
+            assert stack.discard() is op
+        [rec] = [r for r in caplog.records if "Discarded" in r.getMessage()]
+        assert rec.levelname == "WARNING"
+        assert "b, c" in rec.getMessage() and "neither" in rec.getMessage()
+
+
+class TestRemapCount:
+    def test_F_remap_log_counts_only_entries_that_changed(self, caplog):
+        api = FakeYouTubeAPIClient()
+        stack = OperationStack()
+        create = CreatePlaylistOperation(api, "Mix")
+        assert stack.execute(create) and stack.undo() is create
+        old = create.created_playlist_id
+        other = RenameOperation(api, "playlist", "OTHER", "x", "y")
+        mine = PasteOperation(api, _blank("v"), old)
+        stack.redo_stack[:0] = [other, mine]
+        with caplog.at_level("INFO", logger="yanger.operation_history"):
+            assert stack.redo() is create
+        [msg] = [r.getMessage() for r in caplog.records if "remapped" in r.getMessage()]
+        assert "remapped 1 of 2 redo entries" in msg
+        assert other.item_id == "OTHER"
+
+    def test_F_remap_reports_change(self):
+        api = FakeYouTubeAPIClient()
+        op = PasteOperation(api, _blank("v"), "A", "B", is_cut=True)
+        assert op.remap_playlist_id("A", "N") is True
+        assert op.remap_playlist_id("Z", "N") is False
+        assert RenameOperation(api, "playlist", "X", "a", "b").remap_playlist_id("Y", "N") is False
+        assert CreatePlaylistOperation(api, "Mix").remap_playlist_id("Y", "N") is False
+
+
+def test_G_resumed_undo_prompt_quotes_remaining_quota():
+    from yanger.mcp_server import YangerMCPServer
+    _, op = _half_undone_move()
+    fresh = PasteOperation(FakeYouTubeAPIClient(), _blank("a", "b", "c"), "DST", "SRC",
+                           is_cut=True)
+    fresh.added_item_ids, fresh.executed = ["i1", "i2", "i3"], True
+    fresh_prompt = YangerMCPServer._history_prompt(fresh, redo=False)
+    assert "Estimated quota: 300 units" in fresh_prompt and "resuming" not in fresh_prompt
+    prompt = YangerMCPServer._history_prompt(op, redo=False)
+    # 3 removals from DST + 1 re-add into SRC done; 2 re-adds left.
+    assert "Estimated quota: 100 units" in prompt
+    assert "resuming: 4 of 6" in prompt
+
+
+async def test_E_mcp_discard_names_and_returns_the_unfinished_remainder(tmp_path):
+    server = _server(tmp_path)
+    _, op = _half_undone_move()
+    server._operation_stack.undo_stack.append(op)
+    cb = Recorder(accept())
+    async with _session(server, cb) as client:
+        out = await _c(client, "discard_history_entry", {})
+    assert out["success"] is True
+    assert "b, c" in out["unfinished"] and "neither" in out["unfinished"]
+    [call] = cb.calls
+    assert "b, c" in call.message and "neither" in call.message
+
+
+async def test_G_mcp_discard_prompt_labels_create_by_title_and_id(tmp_path):
+    server = _server(tmp_path)
+    cb = Recorder(accept())
+    async with _session(server, cb) as client:
+        pid = (await _c(client, "create_playlist",
+                        {"title": "Road Trip", "description": "harmless words"}))["playlist"]["id"]
+        out = await _c(client, "discard_history_entry", {})
+    [call] = cb.calls
+    assert "create playlist 'Road Trip'" in call.message and pid in call.message
+    assert "harmless words" not in call.message
+    assert pid in out["discarded"] and "harmless words" not in out["discarded"]
+    assert out["unfinished"] is None
+
+
+async def test_G_mcp_discard_redo_prompt_warns_about_newer_entries(tmp_path):
+    server = _server(tmp_path)
+    async with _session(server, Recorder(accept())) as client:
+        old = (await _c(client, "create_playlist", {"title": "Mix"}))["playlist"]["id"]
+        await _c(client, "add_video", {"video_id": VID1, "playlist_id": old})
+        await _c(client, "undo")
+        await _c(client, "undo")
+    cb = Recorder(t.ElicitResult(action="decline"))
+    async with _session(server, cb) as client:
+        await _c(client, "discard_history_entry", {"which": "redo"})
+    [call] = cb.calls
+    assert "1 newer redo entry" in call.message and "depend" in call.message
+    assert len(server._operation_stack.redo_stack) == 2
