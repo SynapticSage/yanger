@@ -56,9 +56,22 @@ class Operation(ABC):
         """
         pass
     
+    def remap_playlist_id(self, old: str, new: str) -> None:
+        """Point this operation at playlist `new` wherever it names playlist `old`.
+
+        Called by OperationStack.redo when a redone create minted a new id for a playlist this
+        (newer) operation targets. Only playlist ids are rewritten: an operation that acts
+        through playlist item ids minted in the old playlist still fails on redo (surfaced as a
+        failed redo, which `OperationStack.discard` can drop).
+        """
+
     def __str__(self) -> str:
         """String representation of the operation."""
         return self.description or self.__class__.__name__
+
+
+def _swap(value: Optional[str], old: str, new: str) -> Optional[str]:
+    return new if value == old else value
 
 
 @dataclass
@@ -71,11 +84,21 @@ class PasteOperation(Operation):
     source_playlist_id: Optional[str] = None
     is_cut: bool = False
     added_item_ids: List[str] = field(default_factory=list)
-    
-    def __init__(self, api_client: Any, videos: List[Video], 
+    position: Optional[int] = None
+
+    def __init__(self, api_client: Any, videos: List[Video],
                  target_playlist_id: str, source_playlist_id: Optional[str] = None,
-                 is_cut: bool = False):
-        """Initialize paste operation."""
+                 is_cut: bool = False, position: Optional[int] = None):
+        """Initialize paste operation.
+
+        `position` is where the first video lands in the target (video i at position + i);
+        None appends. Kept so a redo puts the videos back where the first run did.
+
+        execute() and undo() are resumable: each phase keeps a cursor on the op, so a retry
+        after a part-way API failure continues where it stopped instead of re-adding (a
+        duplicate) or re-removing (an unknown item). A call that succeeded on YouTube but still
+        raised (e.g. a timeout after commit) is not seen by the cursor and is retried.
+        """
         video_count = len(videos)
         action = "Move" if is_cut else "Copy"
         super().__init__(f"{action} {video_count} video(s)")
@@ -86,31 +109,35 @@ class PasteOperation(Operation):
         self.source_playlist_id = source_playlist_id
         self.is_cut = is_cut
         self.added_item_ids = []
-        
+        self.position = position
+        self._removed = 0   # cut: source removals done by the current execute()
+        self._restored = 0  # cut: source re-adds done by the current undo()
+
     def execute(self) -> bool:
         """Execute the paste operation."""
         try:
-            # Reset so a redo (execute after undo) starts from a clean slate
-            # instead of accumulating stale item ids from the prior run.
-            self.added_item_ids = []
-
-            # Add videos to target playlist
-            for video in self.videos:
+            # Add videos to target playlist. A full undo empties added_item_ids, so a redo
+            # starts at 0; a retry after a part-way failure resumes after the last add.
+            for i in range(len(self.added_item_ids), len(self.videos)):
                 item_id = self.api_client.add_video_to_playlist(
-                    video.id,
-                    self.target_playlist_id
+                    self.videos[i].id,
+                    self.target_playlist_id,
+                    position=None if self.position is None else self.position + i,
                 )
                 self.added_item_ids.append(item_id)
 
             # If cut operation, remove from source. video.playlist_item_id is
             # kept current by undo (see below), so this is correct on redo too.
             if self.is_cut and self.source_playlist_id:
-                for video in self.videos:
+                while self._removed < len(self.videos):
+                    video = self.videos[self._removed]
                     if video.playlist_item_id:
                         self.api_client.remove_video_from_playlist(
                             video.playlist_item_id
                         )
-            
+                    self._removed += 1
+                self._removed = 0
+
             self.executed = True
             logger.info(f"Executed: {self.description}")
             return True
@@ -136,20 +163,26 @@ class PasteOperation(Operation):
             # later redo would try to remove the now-invalid original id and
             # leave the video duplicated in both playlists.
             if self.is_cut and self.source_playlist_id:
-                for video in self.videos:
-                    new_item_id = self.api_client.add_video_to_playlist(
+                while self._restored < len(self.videos):
+                    video = self.videos[self._restored]
+                    video.playlist_item_id = self.api_client.add_video_to_playlist(
                         video.id,
                         self.source_playlist_id
                     )
-                    video.playlist_item_id = new_item_id
-            
+                    self._restored += 1
+                self._restored = 0
+
             self.executed = False
             logger.info(f"Undone: {self.description}")
             return True
-            
+
         except _OPERATION_API_ERRORS as e:
             logger.error(f"Failed to undo paste operation: {e}")
             return False
+
+    def remap_playlist_id(self, old: str, new: str) -> None:
+        self.target_playlist_id = _swap(self.target_playlist_id, old, new)
+        self.source_playlist_id = _swap(self.source_playlist_id, old, new)
 
 
 @dataclass
@@ -263,6 +296,11 @@ class RenameOperation(Operation):
         except _OPERATION_API_ERRORS as e:
             logger.error(f"Failed to restore {self.item_type} name: {e}")
             return False
+
+    def remap_playlist_id(self, old: str, new: str) -> None:
+        if self.item_type == "playlist":
+            self.item_id = _swap(self.item_id, old, new)
+        self.playlist_id = _swap(self.playlist_id, old, new)
 
 
 class BulkEditOperation(Operation):
@@ -402,6 +440,16 @@ class BulkEditOperation(Operation):
 
         return True
 
+    def remap_playlist_id(self, old: str, new: str) -> None:
+        # applied_moves/applied_reorders hold these same VideoMove/VideoReorder objects.
+        for move in self.changes.moves:
+            move.source_playlist_id = _swap(move.source_playlist_id, old, new)
+            move.target_playlist_id = _swap(move.target_playlist_id, old, new)
+        for reorder in self.changes.reorders:
+            reorder.playlist_id = _swap(reorder.playlist_id, old, new)
+        for pairs in (self.changes.deletions, self.applied_deletions):
+            pairs[:] = [(video, _swap(pid, old, new)) for video, pid in pairs]
+
 
 class DeleteVideosOperation(Operation):
     """Operation to delete videos from a playlist (with undo support)."""
@@ -422,30 +470,36 @@ class DeleteVideosOperation(Operation):
         self.playlist_id = playlist_id
         self.videos = videos
         self.deleted_videos_data = []  # Store video data for potential undo
-        
+        # Resume cursors (as in PasteOperation): removals done by the current execute() and
+        # re-adds done by the current undo(). Each resets to 0 when its phase completes.
+        self._removed = 0
+        self._restored = 0
+
     def execute(self) -> bool:
         """Delete the videos from the playlist.
-        
+
+        Resumable: a retry after a part-way failure removes only the videos not yet removed.
+
         Returns:
             True if successful, False otherwise
         """
         try:
-            # Store video data before deletion for undo capability
-            self.deleted_videos_data = []
-            
-            for video in self.videos:
-                # Store the video data
-                self.deleted_videos_data.append({
+            if self._removed == 0:
+                # Store video data before deletion for undo capability
+                self.deleted_videos_data = [{
                     'video_id': video.id,
                     'playlist_item_id': video.playlist_item_id,
                     'position': video.position,
                     'title': video.title
-                })
-                
-                # Delete from playlist
+                } for video in self.videos]
+
+            while self._removed < len(self.videos):
+                video = self.videos[self._removed]
                 self.api_client.remove_video_from_playlist(video.playlist_item_id)
                 logger.info(f"Deleted video '{video.title}' from playlist")
-            
+                self._removed += 1
+            self._removed = 0
+
             self.executed = True
             return True
             
@@ -467,20 +521,28 @@ class DeleteVideosOperation(Operation):
         try:
             # Re-add videos to the playlist. Re-adding mints a NEW playlist item id, so
             # capture it back onto the video (as PasteOperation.undo does); otherwise a
-            # redo would try to remove the now-invalid original id.
-            for video, video_data in zip(self.videos, self.deleted_videos_data):
+            # redo would try to remove the now-invalid original id. A retry resumes after
+            # the last re-add, so a part-way failure does not duplicate videos.
+            while self._restored < len(self.videos):
+                video = self.videos[self._restored]
+                video_data = self.deleted_videos_data[self._restored]
                 video.playlist_item_id = self.api_client.add_video_to_playlist(
                     video_data['video_id'],
                     self.playlist_id
                 )
                 logger.info(f"Restored video '{video_data['title']}' to playlist")
-            
+                self._restored += 1
+            self._restored = 0
+
             self.executed = False
             return True
-            
+
         except _OPERATION_API_ERRORS as e:
             logger.error(f"Failed to restore deleted videos: {e}")
             return False
+
+    def remap_playlist_id(self, old: str, new: str) -> None:
+        self.playlist_id = _swap(self.playlist_id, old, new)
 
 
 class OperationStack:
@@ -568,6 +630,8 @@ class OperationStack:
             return None
         
         operation = self.redo_stack.pop()
+        is_create = isinstance(operation, CreatePlaylistOperation)
+        old_playlist_id = operation.created_playlist_id if is_create else None
         try:
             redone = operation.execute()
         except BaseException:
@@ -576,12 +640,37 @@ class OperationStack:
         if redone:
             self.undo_stack.append(operation)
             logger.debug(f"Operation redone: {operation}")
+            new_playlist_id = operation.created_playlist_id if is_create else None
+            if old_playlist_id and new_playlist_id != old_playlist_id:
+                # Re-creating minted a new id. Every entry newer than the create is still on
+                # the redo stack (none older can name it): point them at the new playlist.
+                for later in self.redo_stack:
+                    later.remap_playlist_id(old_playlist_id, new_playlist_id)
+                logger.info(f"Redone create moved playlist {old_playlist_id} -> "
+                            f"{new_playlist_id}; remapped {len(self.redo_stack)} redo entries")
             return operation
         else:
             # Failed to redo, put it back
             self.redo_stack.append(operation)
             return None
     
+    def discard(self, redo: bool = False) -> Optional[Operation]:
+        """Drop the top entry of the undo (or redo) stack WITHOUT touching YouTube.
+
+        For an entry whose undo/redo always fails and so blocks every older entry. Whatever
+        the operation (or a part-way undo/redo of it) did stays as it is.
+
+        Returns:
+            The discarded operation, or None if that stack is empty
+        """
+        stack = self.redo_stack if redo else self.undo_stack
+        if not stack:
+            return None
+        operation = stack.pop()
+        logger.warning(f"Discarded from the {'redo' if redo else 'undo'} history "
+                       f"without changing YouTube: {operation}")
+        return operation
+
     def can_undo(self) -> bool:
         """Check if undo is available."""
         return len(self.undo_stack) > 0

@@ -1446,6 +1446,22 @@ class YangerMCPServer:
                                 "client cannot ask.",
                     inputSchema={"type": "object", "properties": {}},
                 ),
+                Tool(
+                    name="discard_history_entry",
+                    description="Drop the top entry of THIS MCP session's undo (or redo) "
+                                "history WITHOUT changing anything on YouTube and with no quota "
+                                "cost. Use it when undo/redo of that entry keeps failing and "
+                                "blocks the older entries. Always asks the user to confirm and "
+                                "is refused when the client cannot ask.",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "which": {"type": "string", "enum": ["undo", "redo"],
+                                      "default": "undo",
+                                      "description": "Which history to drop the top entry of."},
+                        },
+                    },
+                ),
             ]
 
             # Strictly additive: the gated custom-command tool is APPENDED, and any failure to
@@ -1536,6 +1552,7 @@ class YangerMCPServer:
             # Undo / redo of this session's recorded mutations (ROADMAP 2.2)
             "undo": self._undo,
             "redo": self._redo,
+            "discard_history_entry": self._discard_history_entry,
         }
 
         handler = handlers.get(name)
@@ -2227,6 +2244,46 @@ class YangerMCPServer:
     async def _redo(self, args: dict[str, Any]) -> dict[str, Any]:
         return await self._step_history(redo=True)
 
+    async def _discard_history_entry(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Drop the top undo/redo entry without touching YouTube, only after the user confirms
+        (ROADMAP 2.11: an entry whose undo always fails would otherwise block every older one)."""
+        which = args.get("which", "undo")  # optional; the schema's default
+        if which not in ("undo", "redo"):
+            return {"error": "invalid_argument",
+                    "message": f"which must be 'undo' or 'redo', not {_one_line(which, 40)!r}."}
+        redo = which == "redo"
+        stack = self._operation_stack
+        pending = stack.redo_stack if redo else stack.undo_stack
+        if not pending:
+            return {"error": "nothing_to_discard",
+                    "message": f"The {which} history of this MCP session is empty."}
+        op = pending[-1]
+
+        ctx = self._elicitation_context()
+        if ctx is None:
+            return {"error": "confirmation_unavailable", "message": (
+                "Discarding a history entry needs the user's confirmation via MCP elicitation, "
+                "which this client does not support; nothing was changed.")}
+        refusal = await self._ask_to_confirm(ctx, (
+            f"Discard '{_one_line(str(op))}' from the {which} history WITHOUT changing YouTube? "
+            f"Whatever it (or a partly completed undo/redo of it) did stays as it is, and it can "
+            f"no longer be {'redone' if redo else 'undone'} here. No quota."))
+        if refusal is not None:
+            return refusal
+
+        async with self._history_lock:
+            if not pending or pending[-1] is not op:  # identity: ops compare field-wise
+                return {"error": "history_changed", "message": (
+                    "The history changed while waiting for confirmation; nothing was discarded. "
+                    "Call it again to confirm the current top entry.")}
+            stack.discard(redo=redo)
+        return {
+            "success": True,
+            "discarded": _one_line(str(op)),
+            "can_undo": stack.can_undo(),
+            "can_redo": stack.can_redo(),
+        }
+
     async def _step_history(self, redo: bool) -> dict[str, Any]:
         """Undo or redo the top of this session's history, only after the user confirms."""
         verb = "redo" if redo else "undo"
@@ -2262,15 +2319,22 @@ class YangerMCPServer:
         if done is None:
             return {"error": f"{verb}_failed", "message": (
                 f"The {verb} of '{_one_line(str(op))}' did not complete{detail}. It stays in the "
-                f"history; YouTube may have changed since (a partial {verb} is possible).")}
+                f"history; YouTube may have changed since (a partial {verb} is possible). "
+                f"Calling {verb} again resumes it; if it keeps failing, discard_history_entry "
+                f"(which: '{verb}') drops it without changing YouTube so older entries can be "
+                "reached.")}
 
         await asyncio.to_thread(self._invalidate_after_history, op)
-        return {
+        result = {
             "success": True,
             ("redone" if redo else "undone"): _one_line(str(op)),
             "can_undo": stack.can_undo(),
             "can_redo": stack.can_redo(),
         }
+        if redo and isinstance(op, CreatePlaylistOperation):
+            # The re-created playlist has a NEW id; later redo entries were pointed at it.
+            result["playlist_id"] = op.created_playlist_id
+        return result
 
     # --- Playlist Management ---
 
@@ -2531,7 +2595,7 @@ class YangerMCPServer:
             op = PasteOperation(
                 self.api_client,
                 [Video(id=video_id, playlist_item_id="", title="", channel_title="")],
-                playlist_id)
+                playlist_id, position=position)
             op.added_item_ids = [playlist_item_id]
             op.executed = True
             self._record(op)
