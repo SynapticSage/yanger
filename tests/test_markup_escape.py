@@ -420,14 +420,28 @@ async def test_duplicates_across_playlists_toast_shows_names():
     assert "• [Live] B" in shown(toasts[-1])
 
 
-async def test_export_toast_shows_playlist_title_and_path(tmp_path):
+async def test_export_toast_shows_playlist_title_and_path(tmp_path, monkeypatch):
     from yanger.models import Playlist
+    from yanger.cache import PersistentCache
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))   # any fallback cache would land here
     toasts = []
     out = tmp_path / "[x].json"
     app = SimpleNamespace(
-        api_client=None, _cache=None, command_logger=None, current_videos=_real_videos(),
+        api_client=None, command_logger=None, current_videos=_real_videos(),
+        _cache=PersistentCache(cache_dir=tmp_path / "cache", auto_cleanup=False),
         current_playlist=Playlist(id="PL", title="[Music] Mix"),
         notify=lambda msg, **kw: toasts.append(msg))
     await YouTubeRangerApp.handle_export_command(app, [str(out)])
     assert out.exists()
     assert shown(toasts[-1]) == f"Exported 2 videos from '[Music] Mix' to {out}"
+    assert not (tmp_path / "home").exists()   # no cache opened under HOME
+
+
+def test_default_cache_dir_is_off_home():
+    """conftest's hermetic_cache_config points $YANGER_CACHE_DIR at a per-test temp folder, so
+    a bare PersistentCache() in any test never opens the developer's ~/.cache/yanger."""
+    import os
+    from pathlib import Path
+    from yanger.cache import default_cache_dir
+    assert os.environ.get("YANGER_CACHE_DIR")
+    assert not default_cache_dir().is_relative_to(Path.home())

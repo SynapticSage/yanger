@@ -225,12 +225,19 @@ def fake_api_client():
 
 
 @pytest.fixture(autouse=True)
-def hermetic_cache_config(monkeypatch):
-    """A bare PersistentCache() takes ttl_days / auto_cleanup / directory from config.yaml
-    (roadmap 1.7). Pin them to the built-in defaults so no test reads the developer's own
-    ~/.config/yanger/config.yaml; tests/test_dead_config.py restores the real resolver."""
+def hermetic_cache_config(monkeypatch, tmp_path_factory):
+    """Keep every test off the developer's own config and cache. A bare PersistentCache()
+    takes ttl_days / auto_cleanup / directory from config.yaml (roadmap 1.7) and opens cache.db
+    at $YANGER_CACHE_DIR, else cache.directory, else ~/.cache/yanger. This pins two things:
+    - configured_cache_settings returns the built-in CacheSettings(), so no test reads
+      ~/.config/yanger/config.yaml (tests/test_dead_config.py restores the real resolver);
+    - $YANGER_CACHE_DIR names a fresh per-test temp folder, so a bare PersistentCache()
+      never opens, migrates or cleans ~/.cache/yanger/cache.db. A test that sets or deletes
+      YANGER_CACHE_DIR itself overrides this (tests/test_paths.py does, to test the resolver).
+    """
     monkeypatch.setattr("yanger.config.settings.configured_cache_settings",
                         lambda config_dir=None: CacheSettings())
+    monkeypatch.setenv("YANGER_CACHE_DIR", str(tmp_path_factory.mktemp("yanger-cache")))
 
 
 @pytest.fixture(autouse=True)
