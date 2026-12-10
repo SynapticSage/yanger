@@ -437,11 +437,13 @@ async def test_export_toast_shows_playlist_title_and_path(tmp_path, monkeypatch)
     assert not (tmp_path / "home").exists()   # no cache opened under HOME
 
 
-def test_default_cache_dir_is_off_home():
+def test_default_cache_dir_is_off_home(tmp_path_factory):
     """conftest's hermetic_cache_config points $YANGER_CACHE_DIR at a per-test temp folder, so
-    a bare PersistentCache() in any test never opens the developer's ~/.cache/yanger."""
+    a bare PersistentCache() in any test never opens the developer's ~/.cache/yanger. Checked
+    against pytest's basetemp, not HOME, since basetemp may itself sit under HOME."""
     import os
     from pathlib import Path
     from yanger.cache import default_cache_dir
     assert os.environ.get("YANGER_CACHE_DIR")
-    assert not default_cache_dir().is_relative_to(Path.home())
+    assert default_cache_dir().is_relative_to(tmp_path_factory.getbasetemp())
+    assert not default_cache_dir().is_relative_to(Path.home() / ".cache" / "yanger")
