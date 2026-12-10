@@ -359,11 +359,14 @@ Channel: [[Some Channel]]
   note you renamed in Obsidian is still updated, and a note whose content did not change
   is not rewritten. Only the folder's top level is read, and nothing is written outside it.
 - **## Notes**: everything below this heading at the end of the note is yours and is kept
-  on every re-export. Everything above it is regenerated, including the frontmatter, so
-  properties you add there (tags, aliases) are dropped. Notes from an older yanger gain the
-  heading on the next run (counted as updated). A note with no `## Notes` heading but text
-  after its transcript (say you renamed the heading) is left alone and reported as
-  `no_notes_heading`, and the command exits 1; put `## Notes` back above your text.
+  on every re-export (line endings become LF). Everything above it is regenerated,
+  including the frontmatter, so properties you add there (tags, aliases) are dropped.
+  Notes from an older yanger gain the heading on the next run (counted as updated). A note
+  whose transcript part holds text yanger did not write is left alone and the command
+  exits 1: reported as `no_notes_heading` when it has no `## Notes` heading (say you
+  renamed it; put it back above your text), as `text_above_notes` when the text sits
+  above the heading (move it below). Notes are replaced atomically, so a failed write
+  leaves the old note whole.
 - The summary line counts new / updated / unchanged notes and lists every skipped or
   missing-field count (e.g. `bad_json 1`, `no_duration 3`; `changed` is a transcript
   deleted or re-fetched while the export ran, written on the next run). It exits 1 when a

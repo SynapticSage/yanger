@@ -1,7 +1,8 @@
 """Roadmap 4.17: every Obsidian note ends with a `## Notes` heading, and everything below
 it is the person's: a re-export regenerates the note above the heading and carries the
-section over byte-for-byte. A note with no heading is upgraded only when nothing follows
-its transcript; otherwise it is left alone and reported, so no typed text is lost.
+section's text over (line endings normalized to LF). A note with no heading is upgraded
+only when nothing follows its transcript; otherwise it is left alone and reported, so no
+typed text is lost.
 Temp cache, synthetic ids and titles, no network.
 """
 
@@ -250,3 +251,130 @@ def test_export_counts_no_notes_heading(cache, vault):
                     encoding="utf-8")
     counts = export_obsidian(cache, vault)
     assert counts["no_notes_heading"] == 1 and counts["updated"] == 0
+
+
+# --- review fixes -------------------------------------------------------------------------
+
+def test_failed_write_leaves_the_note_whole(cache, cache_dir, vault, monkeypatch):
+    """A write that dies partway (full disk, crash) must not truncate the note: the
+    person's section may be the only copy of their text."""
+    import yanger.obsidian as obsidian_module
+    note = _first_export(cache, cache_dir, vault)
+    _append(note, OWN)
+    before = note.read_bytes()
+    _store(cache, VID, ["new words"])
+
+    class HalfWriter:
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.f.close()
+
+        def write(self, text):
+            self.f.write(text[:len(text) // 2])
+            self.f.flush()
+            raise OSError(28, "No space left on device")
+
+        def __getattr__(self, name):
+            return getattr(self.f, name)
+
+    monkeypatch.setattr(obsidian_module, "open",
+                        lambda *a, **kw: HalfWriter(open(*a, **kw)), raising=False)
+
+    result = _obsidian(cache_dir, vault)
+
+    assert result.exit_code == 1 and "write_errors 1" in result.output, result.output
+    assert note.read_bytes() == before
+    assert [p.name for p in vault.iterdir()] == [note.name]   # no temp file left behind
+
+
+def test_rewrite_keeps_the_note_mode_and_leaves_no_temp_file(cache, cache_dir, vault):
+    note = _first_export(cache, cache_dir, vault)
+    note.chmod(0o640)
+    _store(cache, VID, ["new words"])
+
+    result = _obsidian(cache_dir, vault)
+
+    assert result.exit_code == 0 and "1 updated" in result.output, result.output
+    assert note.stat().st_mode & 0o777 == 0o640
+    assert [p.name for p in vault.iterdir()] == [note.name]
+
+
+def test_new_note_mode_follows_umask(cache, vault):
+    import os
+    _store(cache, VID, ["words"])
+    old = os.umask(0o027)
+    try:
+        export_obsidian(cache, vault)
+    finally:
+        os.umask(old)
+    assert (vault / f"{VID}.md").stat().st_mode & 0o777 == 0o640
+
+
+def test_whitespace_only_line_does_not_block_the_upgrade(cache, cache_dir, vault):
+    note = _first_export(cache, cache_dir, vault)
+    _pre_417_note(note)
+    _append(note, "   \n\t\n")
+
+    result = _obsidian(cache_dir, vault)
+
+    assert result.exit_code == 0 and "1 updated" in result.output, result.output
+    assert note.read_text(encoding="utf-8").endswith("\n\n## Notes\n")
+
+
+def test_pasted_timestamp_link_to_another_video_is_not_overwritten(cache, cache_dir, vault):
+    note = _first_export(cache, cache_dir, vault)
+    _pre_417_note(note)
+    _append(note, "[1:00](https://youtu.be/otherVid001?t=60) compare with this\n")
+    before = note.read_bytes()
+
+    result = _obsidian(cache_dir, vault)
+
+    assert result.exit_code == 1 and "no_notes_heading 1" in result.output, result.output
+    assert note.read_bytes() == before
+
+
+def test_text_typed_above_notes_heading_is_not_overwritten(cache, cache_dir, vault):
+    note = _first_export(cache, cache_dir, vault)
+    text = note.read_text(encoding="utf-8")
+    note.write_text(text.replace("\n## Notes\n", "\nTYPED ABOVE\n\n## Notes\n"),
+                    encoding="utf-8")
+    before = note.read_bytes()
+    _store(cache, VID, ["new words"])
+
+    result = _obsidian(cache_dir, vault)
+
+    assert result.exit_code == 1 and "text_above_notes 1" in result.output, result.output
+    assert note.read_bytes() == before
+
+
+def test_crlf_note_keeps_its_own_text_with_lf_endings(cache, cache_dir, vault):
+    """Line endings are normalized to LF on rewrite; the text itself is kept."""
+    note = _first_export(cache, cache_dir, vault)
+    _append(note, OWN)
+    note.write_bytes(note.read_bytes().replace(b"\n", b"\r\n"))
+    _store(cache, VID, ["new words"])
+
+    result = _obsidian(cache_dir, vault)
+
+    assert result.exit_code == 0 and "1 updated" in result.output, result.output
+    assert b"\r" not in note.read_bytes()
+    assert _after_heading(note) == OWN
+
+
+def test_no_transcript_heading_message_does_not_claim_a_transcript(cache, vault, caplog):
+    _store(cache, VID, ["words"])
+    export_obsidian(cache, vault)
+    note = vault / f"{VID}.md"
+    text = note.read_text(encoding="utf-8")
+    note.write_text(text.replace("## Transcript", "## Words").replace("## Notes\n", ""),
+                    encoding="utf-8")
+    with caplog.at_level("ERROR", logger="yanger.obsidian"):
+        counts = export_obsidian(cache, vault)
+    assert counts["no_notes_heading"] == 1
+    assert "after its transcript" not in caplog.text
+    assert "did not generate" in caplog.text
