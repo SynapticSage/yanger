@@ -467,6 +467,20 @@ Each table is a SQL view in the cache db (`view_videos`, `view_watches`,
 `view_channels`), created when yanger opens the cache, so you can also query them
 directly with `sqlite3 ~/.cache/yanger/cache.db`.
 
+### Watch digest (`yanger digest`)
+
+```bash
+yanger digest                          # last 30 days, Markdown on stdout
+yanger digest --since 2w -n 5 -o digest.md
+```
+
+A Markdown report built on the tables above: watches, videos, channels, estimated hours,
+top channels, most-watched videos, new channels and transcript coverage. `--since` takes
+a span (30d, 2w, 6m, 1y) or an ISO date. Hours count each watch as one full play (Takeout
+records no watch length); watches with no known duration are counted aside (`yanger
+fetch-metadata` fills durations). Topic clusters, notable claims and questions to revisit
+need saved per-video analyses (roadmap 4.6) and are not in it yet.
+
 ### Automated Data Sync (`yanger sync`)
 
 `yanger sync` is the automated version of the Takeout import above: it drives Google
@@ -630,7 +644,7 @@ async def connect_yanger():
 | `query_table` | Query the `yanger table` tables (videos, watches, channels) from the cache; no auth, at most 500 rows |
 | `corpus_stats` | Videos by transcript status, coverage, fetch queue, failures by kind, watch-history totals |
 | `get_transcript_segment` | Cached caption segments of one video between two timestamps |
-| `list_watch_events` | Watches newest first, filtered by `since` (ISO date/time) and `channel` |
+| `list_watch_events` | Watches newest first, filtered by `since` (ISO date/time or relative, e.g. 30d) and `channel` |
 | `get_video` | One video's metadata, transcript status and watch times in one call |
 | `find_duplicates` | Find duplicate videos |
 | `analyze_playlist` | Get playlist statistics |

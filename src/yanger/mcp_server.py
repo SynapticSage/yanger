@@ -330,24 +330,12 @@ def read_transcript_segments(db_path: Path, video_id: str) -> dict[str, Any]:
 
 
 def normalise_since(since: Any) -> str:
-    """An ISO date or datetime as stored in watch_events.watched_at (UTC, seconds, '+00:00').
-
-    A date is midnight, a naive time is UTC, and a trailing 'Z' is accepted on Python 3.10
-    (whose fromisoformat rejects it). Raises CorpusQueryError otherwise.
-    """
-    hint = "since must be an ISO date or datetime, e.g. 2025-01-31 or 2025-01-31T08:00:00+01:00"
-    if not isinstance(since, str) or not since.strip():
-        raise CorpusQueryError(f"{hint}; got {since!r}")
-    text = since.strip()
-    if text[-1] in "Zz":
-        text = text[:-1] + "+00:00"
+    """table_views.parse_since (ISO date/datetime or relative span such as 30d, as stored in
+    watch_events.watched_at), raising CorpusQueryError."""
     try:
-        dt = datetime.fromisoformat(text)
+        return table_views.parse_since(since)
     except ValueError as e:
-        raise CorpusQueryError(f"{hint}; got {since!r}") from e
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        raise CorpusQueryError(str(e)) from e
 
 
 def list_watch_events(db_path: Path, since: Optional[str], channel: Optional[str],
@@ -1296,7 +1284,9 @@ class YangerMCPServer:
                                 "type": "string",
                                 "description": "Only watches at or after this ISO date or "
                                                "datetime (e.g. 2025-01-31 or "
-                                               "2025-01-31T08:00:00+01:00; no offset = UTC)",
+                                               "2025-01-31T08:00:00+01:00; no offset = UTC), "
+                                               "or a relative span such as 30d, 2w, 6m, 1y "
+                                               "(from now, UTC)",
                             },
                             "channel": {
                                 "type": "string",

@@ -290,10 +290,21 @@ async def test_watch_events_since_normalised(server):
     assert res["since"] == "2025-02-01T00:00:00+00:00"
 
 
-@pytest.mark.parametrize("since", ["yesterday", "30d", 5, ""])
+@pytest.mark.parametrize("since", ["yesterday", "0d", "30x", "30 days", 5, ""])
 async def test_watch_events_bad_since(server, since):
     res = await _watches(server, since=since)
     assert res["error"] == "bad_query"
+
+
+async def test_watch_events_relative_since(server):
+    """Roadmap 4.16: a relative span counts back from now (UTC); the echo is absolute."""
+    from datetime import datetime, timezone
+    res = await _watches(server, since="100y")
+    assert res["count"] == 3
+    assert res["since"].endswith("+00:00")
+    assert res["since"][:4] == str(datetime.now(timezone.utc).year - 100)
+    res = await _watches(server, since="1d")   # the fixture watches are from 2025
+    assert res["count"] == 0 and "error" not in res
 
 
 async def test_watch_events_channel_filter(server):

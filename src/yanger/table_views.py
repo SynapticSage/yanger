@@ -14,6 +14,7 @@ then a dedicated read-only connection whose authorizer allows only reading the c
 views themselves read, with a cap on string/blob size, and an optional deadline.
 """
 
+import calendar
 import csv
 import json
 import re
@@ -21,6 +22,7 @@ import sqlite3
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -34,6 +36,58 @@ WATCH_EVENTS_EMPTY = (
     "watch_events has no watches (ad impressions are not counted): first_watched and "
     "last_watched are blank, watch_count is 0 and the watches table has no rows. Import "
     "watch history with `yanger takeout <Takeout zip or folder>`.")
+
+
+# ----- since ---------------------------------------------------------------------------
+# One parser for the list_watch_events MCP tool (roadmap 4.16) and `yanger digest` (4.3).
+
+SINCE_HINT = ("since must be an ISO date or datetime (2025-01-31, 2025-01-31T08:00:00+01:00) "
+              "or a relative span N d|w|m|y (30d, 2w, 6m, 1y)")
+_RELATIVE = re.compile(r"^\s*(\d+)\s*([dwmy])\s*$", re.IGNORECASE)
+
+
+def _months_back(dt: datetime, n: int) -> datetime:
+    """dt moved n calendar months back, its day clamped to the target month's last day."""
+    year, month0 = divmod(dt.year * 12 + dt.month - 1 - n, 12)
+    if year < 1:
+        raise ValueError("before year 1")
+    return dt.replace(year=year, month=month0 + 1,
+                      day=min(dt.day, calendar.monthrange(year, month0 + 1)[1]))
+
+
+def parse_since(value: Any, now: Optional[datetime] = None) -> str:
+    """A since value as stored in watch_events.watched_at (UTC, seconds, '+00:00').
+
+    A relative span N d|w|m|y (N >= 1; m = calendar months, y = 12 of them) counts back
+    from now (UTC, to the second). Otherwise an ISO date or datetime: a date is midnight, a
+    naive time is UTC, and a trailing 'Z' is accepted on Python 3.10. Raises TableQueryError.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise TableQueryError(f"{SINCE_HINT}; got {value!r}")
+    m = _RELATIVE.match(value)
+    if m:
+        n, unit = int(m.group(1)), m.group(2).lower()
+        if n < 1:
+            raise TableQueryError(f"{SINCE_HINT}; got {value!r} (N must be at least 1)")
+        now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        try:
+            if unit in "dw":
+                dt = now - timedelta(days=n * (7 if unit == "w" else 1))
+            else:
+                dt = _months_back(now, n * (12 if unit == "y" else 1))
+        except (ValueError, OverflowError) as e:
+            raise TableQueryError(f"since {value!r} is too far back; {SINCE_HINT}") from e
+    else:
+        text = value.strip()
+        if text[-1] in "Zz":
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError as e:
+            raise TableQueryError(f"{SINCE_HINT}; got {value!r}") from e
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
 
 
 # ----- view definitions ----------------------------------------------------------------

@@ -956,6 +956,45 @@ def table_command(table, columns, where, sort, limit, output):
     click.echo(f"{len(result.rows)} rows", err=True)
 
 
+@cli.command(name='digest')
+@click.option('--since', default='30d', show_default=True,
+              help='Window start: a relative span N d|w|m|y (30d, 2w, 6m, 1y) or an ISO date.')
+@click.option('-n', '--top', type=click.IntRange(min=1), default=10, show_default=True,
+              help='Rows per list (top channels, most-watched videos, new channels).')
+@click.option('-o', '--output', type=click.Path(dir_okay=False, path_type=Path),
+              help='Write the Markdown to FILE instead of stdout.')
+def digest_command(since, top, output):
+    """A Markdown report of what you watched (roadmap 4.3), from the cache only.
+
+    Examples:
+        yanger digest
+        yanger digest --since 2w -o digest.md
+    """
+    from . import digest as digest_mod
+
+    for handler in logging.getLogger().handlers:   # stdout holds only the report
+        if isinstance(handler, RichHandler):
+            handler.console = Console(stderr=True)
+    try:
+        cache = PersistentCache(auto_cleanup=False)   # creates or refreshes the views
+        markdown, data = digest_mod.build_digest(cache.db_path, since, top)
+    except tv.TableQueryError as e:
+        raise click.UsageError(str(e))
+    except sqlite3.Error as e:
+        raise click.ClickException(f"cache query failed: {e}")
+    for warning in data['warnings']:
+        click.echo(warning, err=True)
+    if output:
+        try:
+            output.write_text(markdown, encoding='utf-8')
+        except OSError as e:
+            raise click.ClickException(f"cannot write {output}: {e}")
+        click.echo(f"Wrote digest ({data['watches']} watches in the window) to {output}",
+                   err=True)
+        return
+    click.echo(markdown, nl=False)   # plain echo: '[' in a title is not rich markup
+
+
 def _export_obsidian(output: Optional[str]) -> None:
     """`yanger export --format obsidian`: cache only, no YouTube call (roadmap 4.5)."""
     from rich.markup import escape
