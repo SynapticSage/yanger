@@ -71,9 +71,9 @@ def cache(tmp_path):
 
 def test_fresh_cache_has_fts_tables_at_v4(tmp_path, cache):
     assert {"transcript_fts", "transcript_fts_state"} <= _tables(cache.db_path)
-    assert _user_version(cache.db_path) == PersistentCache.SCHEMA_VERSION == 4
+    assert _user_version(cache.db_path) == PersistentCache.SCHEMA_VERSION
     PersistentCache(cache_dir=tmp_path, auto_cleanup=False)  # re-open is a no-op
-    assert _user_version(cache.db_path) == 4
+    assert _user_version(cache.db_path) == PersistentCache.SCHEMA_VERSION
 
 
 def test_v3_db_with_cached_transcript_migrates_and_first_search_backfills(tmp_path, cache):
@@ -86,7 +86,7 @@ def test_v3_db_with_cached_transcript_migrates_and_first_search_backfills(tmp_pa
         conn.execute("PRAGMA user_version = 3")
 
     reopened = PersistentCache(cache_dir=tmp_path, auto_cleanup=False)
-    assert _user_version(reopened.db_path) == 4
+    assert _user_version(reopened.db_path) == PersistentCache.SCHEMA_VERSION
 
     first = reopened.search_transcript_segments("legacy transcript")
     assert first["indexed_now"] == 1

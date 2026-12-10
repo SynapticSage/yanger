@@ -5,9 +5,11 @@ Usage: export_new.py CACHE_DB OUT_DIR MANIFEST
 
 MANIFEST has one JSON line per SUCCESS transcript, sorted by video_id: video_id, title,
 channel, watched_at (watch times from the Takeout history, ads excluded), transcript_sha256
-(sha256 of OUT_DIR/<video_id>.json), language, auto_generated, fetched_at and source.
-source is null on every line: the cache does not record whether the api or yt-dlp fetched
-a transcript. `yanger import-transcripts <dir>` rebuilds cache rows from these files.
+(sha256 of OUT_DIR/<video_id>.json), language, auto_generated, fetched_at and source
+('api' or 'yt-dlp', the path that fetched it). source is null when it was not recorded:
+the transcript was cached by a yanger that did not record it, e.g. before roadmap 4.12;
+the last line counts those rows. `yanger import-transcripts <dir>` rebuilds cache rows from
+these files.
 
 Exits 1 (naming each video) without touching MANIFEST if any export fails, if an
 existing <video_id>.json no longer matches the cache ('stale_file': it is never rewritten
@@ -79,7 +81,10 @@ def main(cache_db: Path, out_dir: Path, manifest: Path) -> int:
     tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
                    encoding="utf-8")
     os.replace(tmp, manifest)
-    print(f"manifest: {len(rows)} rows -> {manifest}")
+    unrecorded = sum(r['source'] is None for r in rows)
+    note = (f" ({unrecorded} with no recorded source: the yanger that cached them did "
+            f"not record it)" if unrecorded else "")
+    print(f"manifest: {len(rows)} rows -> {manifest}{note}")
     return 0
 
 
