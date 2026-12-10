@@ -220,3 +220,66 @@ def test_mcp_moves_console_logging_to_stderr(monkeypatch):
     assert result.exit_code == 0, result.output
     assert "a path note" not in result.stdout
     assert isinstance(handler.console, Console) and handler.console.stderr
+
+
+# ----- review fixes ----------------------------------------------------------------------
+
+def test_unreadable_legacy_folder_counts_as_in_use_and_is_noted(home, monkeypatch, tmp_path):
+    """A legacy folder yanger cannot look into may hold the real cache: resolution must not
+    silently switch to an empty XDG folder (review finding 2)."""
+    import os
+    if os.geteuid() == 0:
+        pytest.skip("root reads through chmod 000")
+    legacy = home / ".cache" / "yanger"
+    _touch(legacy / "cache.db", b"real")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+    legacy.chmod(0)
+    try:
+        assert paths.cache_root() == legacy
+    finally:
+        legacy.chmod(0o755)
+    assert any("cannot check" in n and str(legacy) in n for n in paths.notes())
+    assert not (tmp_path / "xdg-cache").exists()
+
+
+def test_auth_failure_hint_names_the_resolved_config_dir(home, monkeypatch, tmp_path):
+    xdg = tmp_path / "xdg-config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.setattr(cli_mod, "console", Console(width=1000))
+
+    def missing(self):
+        raise FileNotFoundError("no client secret")
+    monkeypatch.setattr(cli_mod.YouTubeAuth, "authenticate", missing)
+    result = CliRunner().invoke(cli, ["auth"])
+    assert result.exit_code == 1
+    assert str(xdg / "yanger" / "client_secret.json") in result.output
+    assert "~/.config/yanger/client_secret.json" not in result.output
+
+
+def test_reset_says_when_a_legacy_folder_takes_over(home, monkeypatch, tmp_path):
+    """Both locations in use: deleting the XDG markers hands resolution back to the stale
+    legacy folder, and reset must say so (review finding 5)."""
+    xdg_cache = tmp_path / "xdg-cache"
+    xdg_config = tmp_path / "xdg-config"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_cache))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_config))
+    monkeypatch.setattr(cli_mod, "console", Console(width=1000))
+    _touch(xdg_cache / "yanger" / "cache.db")
+    _touch(xdg_config / "yanger" / "config.yaml", b"ui: {}\n")
+    _touch(home / ".cache" / "yanger" / "cache.db", b"old")
+    _touch(home / ".config" / "yanger" / "config.yaml", b"old")
+
+    result = CliRunner().invoke(cli, ["reset", "--reset-cache", "--reset-config", "--yes"])
+    assert result.exit_code == 0, result.output
+    lines = [line for line in result.output.splitlines() if "now reads" in line]
+    assert any(str(home / ".cache" / "yanger") in line for line in lines), result.output
+    assert any(str(home / ".config" / "yanger") in line for line in lines), result.output
+
+
+def test_reset_without_a_takeover_prints_no_takeover_line(home, monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+    monkeypatch.setattr(cli_mod, "console", Console(width=1000))
+    _touch(tmp_path / "xdg-cache" / "yanger" / "cache.db")
+    result = CliRunner().invoke(cli, ["reset", "--reset-cache", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert "now reads" not in result.output

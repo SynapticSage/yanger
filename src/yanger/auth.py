@@ -34,7 +34,7 @@ def resolve_token_file(configured: Optional[str] = None) -> Path:
 
     An absolute configured path wins; a relative one is anchored under the
     config dir (never the arbitrary process cwd). When unset, prefer the
-    canonical ``~/.config/yanger/token.json`` but fall back to a legacy
+    canonical ``config_dir()/token.json`` but fall back to a legacy
     ``./token.json`` if one already exists, so existing setups keep working.
     """
     if configured:

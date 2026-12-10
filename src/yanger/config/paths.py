@@ -43,7 +43,19 @@ def _xdg_base(var: str, default_rel: str) -> Path:
 
 
 def _in_use(folder: Path, markers: Iterable[str]) -> bool:
-    return any((folder / marker).exists() for marker in markers)
+    """True if a marker exists, or cannot be checked: an unreadable folder may hold the real
+    files, so it must never silently lose to an empty one (Path.exists() hides the error)."""
+    for marker in markers:
+        try:
+            os.stat(folder / marker)
+            return True
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as e:
+            _note(f"cannot check {folder} for yanger's files ({type(e).__name__}: "
+                  f"{e.strerror or e}); treating it as in use")
+            return True
+    return False
 
 
 def _resolve(kind: str, preferred: Path, legacy: Path, markers: Iterable[str]) -> Path:

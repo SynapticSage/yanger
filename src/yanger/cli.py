@@ -164,7 +164,9 @@ def auth(client_secrets: str, token_file: str):
         console.print("1. Go to https://console.cloud.google.com/")
         console.print("2. Create a project and enable YouTube Data API v3")
         console.print("3. Create OAuth 2.0 credentials (Desktop type)")
-        console.print("4. Download and save as: ~/.config/yanger/client_secret.json")
+        from rich.markup import escape
+        console.print("4. Download and save as: "
+                      f"{escape(str(config_dir() / 'client_secret.json'))}")
         console.print("   (a ./config/client_secret.json in the repo also works)")
         sys.exit(1)
     except Exception as e:
@@ -192,6 +194,9 @@ def reset(reset_token: bool, reset_cache: bool, reset_config: bool, yes: bool):
     if not any([reset_token, reset_cache, reset_config]):
         console.print("Nothing to reset. Use --help to see options.")
         return
+    # With both an XDG and a legacy folder in use, deleting the XDG markers hands resolution
+    # back to the legacy folder and its stale files: compare before and after, and say so.
+    roots_before = {"cache": default_cache_dir(), "config": config_dir()}
 
     if reset_token:
         # Use the shared resolver so we remove the token that auth/mcp actually use.
@@ -238,6 +243,13 @@ def reset(reset_token: bool, reset_cache: bool, reset_config: bool, yes: bool):
                 console.print(f"[green]✓[/green] Removed {config_file}")
         else:
             console.print(f"No user config found ({config_file})")
+
+    from rich.markup import escape
+    roots_after = {"cache": default_cache_dir(), "config": config_dir()}
+    for kind, before in roots_before.items():
+        if roots_after[kind] != before:
+            console.print(f"[yellow]Warning:[/yellow] yanger now reads its {kind} from "
+                          f"{escape(str(roots_after[kind]))}, not {escape(str(before))}")
 
 
 @cli.command()
@@ -1103,7 +1115,7 @@ def import_transcripts(data_dir: Path, overwrite: bool):
     Reads DATA_DIR/manifest.jsonl and DATA_DIR/transcripts/<id>.json, as written by
     scripts/daily-transcripts/export_new.py, and writes each transcript plus its
     full-text index into the cache (default_cache_dir(): $YANGER_CACHE_DIR, else
-    config.yaml's cache.directory, else ~/.cache/yanger). A manifest
+    config.yaml's cache.directory, else paths.cache_root()). A manifest
     source of null means the cache did not record whether the api or yt-dlp fetched it.
     Exits 1 if any row conflicts, any file or manifest line is missing or damaged, or a
     transcripts/*.json is not in the manifest; every valid row is still imported.

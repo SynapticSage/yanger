@@ -26,7 +26,7 @@ class UISettings:
 @dataclass
 class CacheSettings:
     """Cache-related settings."""
-    # Empty = ~/.cache/yanger. A relative path is relative to home; `~` is expanded.
+    # Empty = paths.cache_root() ($XDG_CACHE_HOME/yanger or ~/.cache/yanger). A relative path is relative to home; `~` is expanded.
     # $YANGER_CACHE_DIR wins over it (cache.default_cache_dir).
     directory: str = ""
     ttl_days: int = 7  # Time-to-live in days
@@ -71,7 +71,7 @@ class TranscriptSettings:
 @dataclass
 class YouTubeSettings:
     """YouTube API settings."""
-    # Empty = let auth.resolve_*_file() pick the canonical ~/.config/yanger
+    # Empty = let auth.resolve_*_file() pick the canonical paths.config_dir()
     # location (with legacy fallbacks). A non-empty value here would be treated
     # as an explicit override and bypass that single-source resolution.
     client_secrets_file: str = ""
