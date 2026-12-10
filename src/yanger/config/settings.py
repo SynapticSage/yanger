@@ -133,7 +133,8 @@ class MCPSettings:
     custom commands (arbitrary shell, ``shell=True``) against videos. Off by default because
     it is LLM-driven shell execution; only the user's own registered templates can run. A
     command flagged ``confirm: true`` runs over MCP only after the client's user approves it by
-    form elicitation, and is hidden and refused when the client cannot elicit.
+    form elicitation; when the client cannot elicit, it is left out of the tool's enum and
+    refused (``yanger://commands`` still lists it, with ``confirm: true``).
     NB: enabling this exposes the ENTIRE registry, including any ``YANGER_CMD_*`` inherited from
     the MCP client's launch environment.
     """

@@ -99,8 +99,9 @@ mcp:
   # custom commands above (arbitrary shell) against videos. OFF by default — it is LLM-driven
   # shell execution. When enabled, the LLM can only pick a command BY NAME (not supply its own),
   # and every video id is shell-quoted. A `confirm: true` command runs over MCP only after the
-  # client's user approves it by form elicitation, and is hidden and refused when the client
-  # cannot elicit. NB: enabling exposes the ENTIRE registry, including any
+  # client's user approves it by form elicitation; when the client cannot elicit, it is left
+  # out of the tool's enum and refused (yanger://commands still lists it, with confirm: true).
+  # NB: enabling exposes the ENTIRE registry, including any
   # YANGER_CMD_* inherited from the MCP client's launch environment. Also settable via the
   # YANGER_MCP_ALLOW_CUSTOM_COMMANDS=1 env var.
   allow_custom_commands: false
