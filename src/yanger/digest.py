@@ -1,6 +1,7 @@
 """`yanger digest` (roadmap 4.3): a Markdown report of what was watched in a window.
 
-Read from the 4.2 views (table_views: view_watches, view_channels) in the local cache only.
+Read from the 4.2 view view_watches (table_views) in the local cache only. Channels are
+grouped by the display name on each watch, in Top channels and New channels alike.
 Hours watched are an estimate: Takeout records no watch length, so each watch counts as one
 full play of the video's duration, and a watch whose duration is unknown is counted aside.
 Topic clusters, notable claims and questions to revisit need saved per-video analyses
@@ -63,12 +64,13 @@ def collect_digest(db_path: Path, since: str, top: int, now: datetime) -> Dict[s
             "FROM view_watches WHERE watched_at >= ? ORDER BY watched_at", (since,)).fetchall()
         total, newest = conn.execute(
             "SELECT COUNT(*), MAX(watched_at) FROM watch_events WHERE is_ad = 0").fetchone()
-        # A NULL channel group is videos with no known channel, not a channel.
+        # Same per-watch channel as Top channels (view_channels groups by the video-level
+        # name instead). A NULL channel group is videos with no known channel, not a channel.
         new_channels = [
             {"channel": c, "first_watched": f, "watch_count": n}
             for c, f, n in conn.execute(
-                "SELECT channel, first_watched, watch_count FROM view_channels "
-                "WHERE first_watched >= ? AND channel IS NOT NULL "
+                "SELECT channel, MIN(watched_at) AS first_watched, COUNT(*) FROM view_watches "
+                "WHERE channel IS NOT NULL GROUP BY channel HAVING first_watched >= ? "
                 "ORDER BY first_watched DESC, channel", (since,))]
 
     seconds = unknown = 0
@@ -106,7 +108,8 @@ def collect_digest(db_path: Path, since: str, top: int, now: datetime) -> Dict[s
     elif now - _as_utc(newest) > STALE_AFTER:
         days = (now - _as_utc(newest)).days
         warnings.append(
-            f"The newest watch in the cache is {newest}, {days} days before this digest; "
+            f"The newest watch in the cache is {newest}, {days} day{'' if days == 1 else 's'} "
+            "before this digest; "
             "later watches are not in it. Re-import watch history with `yanger takeout` "
             "to update.")
     return {
@@ -177,7 +180,9 @@ def render_markdown(data: Dict[str, Any]) -> str:
         out += ["No video was watched more than once in this window.", ""]
 
     out += ["## New channels", "",
-            "Channels first watched in this window.", ""]
+            "Channels first watched in this window. Channels here and in Top channels are "
+            "grouped by the channel name recorded on each watch, so a renamed channel shows "
+            "under each name and can appear here as new under its new name.", ""]
     if data["new_channels"]:
         out += ["| Channel | First watched | Watches |", "| --- | --- | --- |"]
         out += [f"| {_md(c['channel'])} | {c['first_watched']} | {c['watch_count']} |"

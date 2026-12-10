@@ -66,7 +66,11 @@ def parse_since(value: Any, now: Optional[datetime] = None) -> str:
         raise TableQueryError(f"{SINCE_HINT}; got {value!r}")
     m = _RELATIVE.match(value)
     if m:
-        n, unit = int(m.group(1)), m.group(2).lower()
+        unit, too_far = m.group(2).lower(), f"since {value!r} is too far back; {SINCE_HINT}"
+        try:
+            n = int(m.group(1))   # ValueError past Python's int-string digit limit
+        except ValueError as e:
+            raise TableQueryError(too_far) from e
         if n < 1:
             raise TableQueryError(f"{SINCE_HINT}; got {value!r} (N must be at least 1)")
         now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -76,7 +80,7 @@ def parse_since(value: Any, now: Optional[datetime] = None) -> str:
             else:
                 dt = _months_back(now, n * (12 if unit == "y" else 1))
         except (ValueError, OverflowError) as e:
-            raise TableQueryError(f"since {value!r} is too far back; {SINCE_HINT}") from e
+            raise TableQueryError(too_far) from e
     else:
         text = value.strip()
         if text[-1] in "Zz":
@@ -87,7 +91,11 @@ def parse_since(value: Any, now: Optional[datetime] = None) -> str:
             raise TableQueryError(f"{SINCE_HINT}; got {value!r}") from e
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    try:
+        dt = dt.astimezone(timezone.utc)   # 0001-01-01T00:00+01:00 falls before year 1
+    except OverflowError as e:
+        raise TableQueryError(f"since {value!r} is out of range in UTC; {SINCE_HINT}") from e
+    return dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
 
 
 # ----- view definitions ----------------------------------------------------------------

@@ -121,7 +121,9 @@ def test_parse_since_iso_passthrough(value, expected):
 
 
 @pytest.mark.parametrize("value", ["0d", "30x", "30 days", "", "  ", 5, None, "yesterday",
-                                   "999999y", "99999999999d"])
+                                   "999999y", "99999999999d",
+                                   pytest.param("9" * 5000 + "d", id="5000-digit-N"),
+                                   "0001-01-01T00:00:00+01:00", "9999-12-31T23:00:00-05:00"])
 def test_parse_since_rejects(value):
     with pytest.raises(tv.TableQueryError) as e:
         tv.parse_since(value, now=NOW)
@@ -179,6 +181,28 @@ def test_new_channels_exclude_earlier_first_watch(cache):
     cut = _collect(cache, top=1)
     assert [c["channel"] for c in cut["new_channels"]] == ["ChanD"]
     assert "Showing 1 of 3 new channels." in digest_mod.render_markdown(cut)
+
+
+def test_new_channels_use_the_per_watch_channel_like_top_channels(cache):
+    """One video watched under two channel names (a rename): both sections group the same way."""
+    cache.add_watch_events([
+        _event("vidggggggg7", "2026-03-05T08:00:00+00:00", "Renamed", "OldName"),
+        _event("vidggggggg7", "2026-03-06T08:00:00+00:00", "Renamed", "NewName"),
+    ])
+    d = _collect(cache)
+    top = {c["channel"]: c["watches"] for c in d["top_channels"]}
+    new = {c["channel"]: c["watch_count"] for c in d["new_channels"]}
+    assert new["OldName"] == top["OldName"] == 1
+    assert new["NewName"] == top["NewName"] == 1
+    assert set(new) <= set(top)
+    assert "grouped by the channel name recorded on each watch" in (
+        digest_mod.render_markdown(d))
+
+
+def test_stale_warning_says_one_day(cache):
+    later = datetime(2026, 4, 1, 20, 0, 0, tzinfo=timezone.utc)   # 1 day 12 h after newest
+    d = _collect(cache, now=later)
+    assert any("1 day before" in w for w in d["warnings"]), d["warnings"]
 
 
 def test_transcript_coverage_per_distinct_video(cache):
@@ -296,6 +320,14 @@ def test_cli_stdout_default(cache, monkeypatch):
 def test_cli_bad_since(cache):
     result = CliRunner().invoke(cli, ["digest", "--since", "3x"])
     assert result.exit_code == 2
+    assert "relative span N d|w|m|y" in result.stderr
+
+
+@pytest.mark.parametrize("since", [pytest.param("9" * 5000 + "d", id="5000-digit-N"),
+                                   "0001-01-01T00:00:00+01:00"])
+def test_cli_since_out_of_range_is_usage_error(cache, since):
+    result = CliRunner().invoke(cli, ["digest", "--since", since])
+    assert result.exit_code == 2, result.output
     assert "relative span N d|w|m|y" in result.stderr
 
 
