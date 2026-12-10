@@ -87,7 +87,7 @@ from .core.transcript_fetcher import (
 from .core.proxy import ProxySettings as CoreProxySettings
 from .config.settings import load_settings
 from .core.custom_command import (
-    load_command_registry, resolve_commands, run_command_capture,
+    is_tui_only, load_command_registry, resolve_commands, run_command_capture,
 )
 from .models import Playlist, Video, PrivacyStatus, is_valid_video_id
 from .duplicates import DuplicateDetector
@@ -1962,7 +1962,8 @@ class YangerMCPServer:
         """The gated ``run_custom_command`` tool, or ``[]`` when the opt-in is off / no eligible
         commands. ``confirm: true`` commands ("always ask me") are advertised only when the
         current client supports form elicitation, so the user can be asked; otherwise they are
-        left out (and refused in the handler too, as defense-in-depth). This runs inside the
+        left out (and refused in the handler too, as defense-in-depth). TUI-only commands
+        ({title}/stdin, see ``is_tui_only``) are always left out. This runs inside the
         list_tools request, so the session's capabilities are available here."""
         settings = self._settings or load_settings()
         self._settings = settings
@@ -1970,7 +1971,8 @@ class YangerMCPServer:
             return []
         registry = load_command_registry(settings)
         can_elicit = self._elicitation_context() is not None
-        names = sorted(name for name, spec in registry.items() if not spec.confirm or can_elicit)
+        names = sorted(name for name, spec in registry.items()
+                       if not is_tui_only(spec) and (not spec.confirm or can_elicit))
         if not names:
             return []
         return [
@@ -2021,7 +2023,8 @@ class YangerMCPServer:
         no shell metacharacters) BEFORE any command is built — ``shlex.quote`` alone is bypassable
         when a user's template embeds the placeholder inside quotes (``echo "got {id}"`` +
         ``$(...)``); ``confirm: true`` commands run only after the client's user explicitly approves
-        via elicitation, and are refused when the client cannot be asked.
+        via elicitation, and are refused when the client cannot be asked; TUI-only commands
+        ({title}/stdin) are refused with ``tui_only`` before any id is looked at.
 
         Expected refusals return a structured ``{"error": <code>, ...}`` (like the fabric tools),
         so the LLM gets an actionable code rather than a generic exception.
@@ -2040,6 +2043,10 @@ class YangerMCPServer:
         if spec is None:
             return {"error": "unknown_command", "message": f"No custom command named '{name}'.",
                     "available": sorted(registry)}
+        if is_tui_only(spec):
+            return {"error": "tui_only", "command": name, "message": (
+                f"Custom command '{name}' uses {{title}} or stdin, which is TUI-only; "
+                f"run it from the TUI (:run {name}).")}
 
         video_ids = args.get("video_ids") or []
         if not isinstance(video_ids, list) or not video_ids:
@@ -2063,9 +2070,8 @@ class YangerMCPServer:
             # Ignore junk / 0 / negative (0 would mean "unlimited" in _truncate_transcript).
             max_chars = CUSTOM_COMMAND_MAX_OUTPUT_CHARS
 
-        # Minimal stand-in for a Video: resolve_commands/build_* read only `.id`. NOTE: when the
-        # planned {title} placeholder lands (ROADMAP), build_command will read `.title` and this
-        # shim must be replaced with hydrated Video objects (a cache/metadata fetch) for MCP.
+        # Minimal stand-in for a Video: non-interactive resolve_commands reads only .id
+        # ({title} commands were refused above as tui_only).
         targets = [SimpleNamespace(id=v) for v in video_ids]
 
         # resolve_commands is the single owner of the batch/per-video dispatch (shared with the TUI).
