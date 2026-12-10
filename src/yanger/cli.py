@@ -361,7 +361,8 @@ def takeout(ctx, paths, merge, verbose):
                         videos=videos,
                         source='takeout',
                         description=description,
-                        merge=True
+                        merge=True,
+                        newest_first=(playlist.source == 'history'),
                     )
                     updated_count += 1
                     total_videos += len(videos)

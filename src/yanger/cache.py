@@ -746,7 +746,8 @@ class PersistentCache:
     def update_or_create_virtual_playlist(self, name: str, videos: List[Dict],
                                          source: str = 'takeout',
                                          description: str = '',
-                                         merge: bool = True) -> str:
+                                         merge: bool = True,
+                                         newest_first: bool = False) -> str:
         """Update existing virtual playlist or create new one.
         
         Args:
@@ -755,7 +756,10 @@ class PersistentCache:
             source: Source of the playlist ('takeout', 'manual', etc.)
             description: Playlist description
             merge: If True, merge with existing videos. If False, replace all videos.
-            
+            newest_first: History (4.11): after a merge, re-sequence position by
+                added_at, newest first. Leave False for playlists whose stored order
+                is the person's own.
+
         Returns:
             Playlist ID
         """
@@ -775,10 +779,10 @@ class PersistentCache:
                     
                     # Get max position for appending
                     cursor = conn.execute("""
-                        SELECT MAX(position) FROM virtual_videos
+                        SELECT COALESCE(MAX(position), -1) FROM virtual_videos
                         WHERE playlist_id = ?
                     """, (playlist_id,))
-                    max_position = cursor.fetchone()[0] or -1
+                    max_position = cursor.fetchone()[0]
                     
                     # Add new videos; backfill empty fields of existing ones (S16)
                     new_videos_count = 0
@@ -802,7 +806,10 @@ class PersistentCache:
                                 max_position
                             ))
                             new_videos_count += 1
-                    
+
+                    resequenced = (self._resequence_newest_first(conn, playlist_id)
+                                   if newest_first else 0)
+
                     # Update video count
                     conn.execute("""
                         UPDATE virtual_playlists
@@ -816,7 +823,8 @@ class PersistentCache:
                     
                     conn.commit()
                     logger.info(f"Merged {new_videos_count} new videos into playlist '{name}'; "
-                                f"backfilled {backfilled_count} existing")
+                                f"backfilled {backfilled_count} existing; "
+                                f"re-sequenced {resequenced} rows newest first")
 
                 else:
                     # Replace mode: delete existing videos and add new ones
@@ -852,6 +860,22 @@ class PersistentCache:
             # Create new playlist
             return self.import_virtual_playlist(name, videos, source, description)
     
+    @staticmethod
+    def _resequence_newest_first(conn, playlist_id: str) -> int:
+        """Rewrite position 0..n-1 by added_at, newest first (4.11). Rows without
+        added_at go last; ties keep their prior order. added_at compares as text, which
+        is chronological for the UTC ISO strings the Takeout parsers produce. Returns
+        the number of rows re-sequenced."""
+        video_ids = [row[0] for row in conn.execute("""
+            SELECT video_id FROM virtual_videos WHERE playlist_id = ?
+            ORDER BY added_at IS NULL, added_at DESC, position, id
+        """, (playlist_id,))]
+        conn.executemany(
+            "UPDATE virtual_videos SET position = ?"
+            " WHERE playlist_id = ? AND video_id = ?",
+            [(i, playlist_id, vid) for i, vid in enumerate(video_ids)])
+        return len(video_ids)
+
     @staticmethod
     def _backfill_virtual_video(conn, playlist_id: str, video: Dict) -> int:
         """Merge mode (S16): fill an existing row's empty title / channel and move added_at
