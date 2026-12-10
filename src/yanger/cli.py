@@ -361,7 +361,8 @@ def takeout(ctx, paths, merge, verbose):
                         videos=videos,
                         source='takeout',
                         description=description,
-                        merge=True
+                        merge=True,
+                        newest_first=(playlist.source == 'history'),
                     )
                     updated_count += 1
                     total_videos += len(videos)
@@ -419,6 +420,7 @@ def takeout(ctx, paths, merge, verbose):
                             'channel_title': w.channel,
                             'channel_id': w.channel_id,
                             'is_ad': w.is_ad,
+                            'is_music': w.is_music,
                         }
                         for w in playlist.watches
                     ])
@@ -954,6 +956,45 @@ def table_command(table, columns, where, sort, limit, output):
     click.echo(f"{len(result.rows)} rows", err=True)
 
 
+@cli.command(name='digest')
+@click.option('--since', default='30d', show_default=True,
+              help='Window start: a relative span N d|w|m|y (30d, 2w, 6m, 1y) or an ISO date.')
+@click.option('-n', '--top', type=click.IntRange(min=1), default=10, show_default=True,
+              help='Rows per list (top channels, most-watched videos, new channels).')
+@click.option('-o', '--output', type=click.Path(dir_okay=False, path_type=Path),
+              help='Write the Markdown to FILE instead of stdout.')
+def digest_command(since, top, output):
+    """A Markdown report of what you watched (roadmap 4.3), from the cache only.
+
+    Examples:
+        yanger digest
+        yanger digest --since 2w -o digest.md
+    """
+    from . import digest as digest_mod
+
+    for handler in logging.getLogger().handlers:   # stdout holds only the report
+        if isinstance(handler, RichHandler):
+            handler.console = Console(stderr=True)
+    try:
+        cache = PersistentCache(auto_cleanup=False)   # creates or refreshes the views
+        markdown, data = digest_mod.build_digest(cache.db_path, since, top)
+    except tv.TableQueryError as e:
+        raise click.UsageError(str(e))
+    except sqlite3.Error as e:
+        raise click.ClickException(f"cache query failed: {e}")
+    for warning in data['warnings']:
+        click.echo(warning, err=True)
+    if output:
+        try:
+            output.write_text(markdown, encoding='utf-8')
+        except OSError as e:
+            raise click.ClickException(f"cannot write {output}: {e}")
+        click.echo(f"Wrote digest ({data['watches']} watches in the window) to {output}",
+                   err=True)
+        return
+    click.echo(markdown, nl=False)   # plain echo: '[' in a title is not rich markup
+
+
 def _export_obsidian(output: Optional[str]) -> None:
     """`yanger export --format obsidian`: cache only, no YouTube call (roadmap 4.5)."""
     from rich.markup import escape
@@ -1074,8 +1115,8 @@ def import_transcripts(data_dir: Path, overwrite: bool):
 
     Reads DATA_DIR/manifest.jsonl and DATA_DIR/transcripts/<id>.json, as written by
     scripts/daily-transcripts/export_new.py, and writes each transcript plus its
-    full-text index into the cache ($YANGER_CACHE_DIR or ~/.cache/yanger). A manifest
-    source of null means the cache did not record whether the api or yt-dlp fetched it.
+    full-text index into the cache ($YANGER_CACHE_DIR or ~/.cache/yanger). Each row's
+    source ('api' / 'yt-dlp', or null when it was not recorded) is kept.
     Exits 1 if any row conflicts, any file or manifest line is missing or damaged, or a
     transcripts/*.json is not in the manifest; every valid row is still imported.
     """
@@ -1177,7 +1218,9 @@ def fetch_metadata(playlist, batch_size, limit, since, days_ago, dry_run, verbos
         num_batches = (len(video_ids) + batch_size - 1) // batch_size
         quota_cost = num_batches  # 1 quota unit per batch
         
-        console.print(f"\nFound [bold]{len(video_ids)}[/bold] videos without metadata")
+        # A YouTube category too (roadmap 4.15): videos fetched before it are offered once.
+        console.print(f"\nFound [bold]{len(video_ids)}[/bold] videos without metadata "
+                      "or a YouTube category")
         if since_date:
             if since:
                 console.print(f"Filtering videos added after: [bold]{since}[/bold]")
@@ -1213,8 +1256,9 @@ def fetch_metadata(playlist, batch_size, limit, since, days_ago, dry_run, verbos
 
         # Fetch metadata with progress bar
         updated_count = 0
+        marked_count = 0   # rows set to category '' (fetched, YouTube has none)
         failed_ids = []
-        
+
         with Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
@@ -1240,12 +1284,15 @@ def fetch_metadata(playlist, batch_size, limit, since, days_ago, dry_run, verbos
                     
                     # Track videos that weren't found
                     found_ids = {v['video_id'] for v in videos_data}
-                    for vid in batch:
-                        if vid not in found_ids:
-                            failed_ids.append(vid)
-                            if verbose:
-                                console.print(f"  ✗ {vid} - Video not found or private")
-                    
+                    missing = [vid for vid in batch if vid not in found_ids]
+                    for vid in missing:
+                        failed_ids.append(vid)
+                        if verbose:
+                            console.print(f"  ✗ {vid} - Video not found or private")
+                    # Their category is unavailable: stop re-selecting them for it. An API
+                    # error raises (below), so an empty answer here means all are gone.
+                    marked_count += cache.mark_category_unavailable(missing)
+
                 except Exception as e:
                     console.print(f"[red]Error fetching batch: {e}[/red]")
                     failed_ids.extend(batch)
@@ -1261,7 +1308,10 @@ def fetch_metadata(playlist, batch_size, limit, since, days_ago, dry_run, verbos
                 console.print("\n  Failed video IDs:")
                 for vid in failed_ids:
                     console.print(f"    - {vid}")
-        
+        if marked_count:
+            console.print(f"  Marked {marked_count} videos as having no YouTube category "
+                          "(deleted or private); they will not be requested again")
+
         console.print(f"\nQuota used: {quota_cost} units")
         console.print(f"Remaining quota: {api_client.get_quota_remaining()}/10000")
         

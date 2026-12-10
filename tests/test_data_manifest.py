@@ -179,20 +179,17 @@ def test_export_new_writes_manifest_and_files(source, tmp_path, capsys):
     assert "exported 0 new transcripts" in capsys.readouterr().out
 
 
-def test_export_new_fails_loudly_on_stale_file_and_leaves_it(source, tmp_path, capsys):
+def test_export_new_rewrites_stale_file(source, tmp_path, capsys):
+    # Roadmap 4.13 (was: fail loudly and leave it); more cases in test_export_new_rewrite.py.
     data_dir = tmp_path / "data"
     assert _export(source, data_dir) == 0
     stale = data_dir / "transcripts" / f"{VID_A}.json"
     stale.write_text('{"tampered": true}', encoding="utf-8")
     capsys.readouterr()
 
-    assert _export(source, data_dir) == 1
-    err = capsys.readouterr().err
-    assert f"stale_file {VID_A}" in err and "1 stale_file" in err
-    assert stale.read_text(encoding="utf-8") == '{"tampered": true}'   # not rewritten
-
-    stale.unlink()                                   # the printed repair: delete and rerun
     assert _export(source, data_dir) == 0
+    out = capsys.readouterr().out
+    assert f"rewrote {VID_A}" in out and "rewrote 1 stale" in out
     assert hashlib.sha256(stale.read_bytes()).hexdigest() == _manifest(data_dir)[0]["transcript_sha256"]
 
 
@@ -438,9 +435,12 @@ def test_export_failure_keeps_previous_manifest(source, tmp_path, capsys):
     before = (data_dir / "manifest.jsonl").read_bytes()
     _store(source, VID_A, ["a re-fetched transcript"])
     _store(source, VID_E, ["a new transcript"])
+    (data_dir / "transcripts" / "strayvid000.json").write_text("{}", encoding="utf-8")
 
-    assert _export(source, data_dir) == 1
-    assert f"stale_file {VID_A}" in capsys.readouterr().err
+    assert _export(source, data_dir) == 1          # the stray fails it (4.13 rewrites stale)
+    err = capsys.readouterr().err
+    assert "unlisted strayvid000" in err
+    assert f"stale_file {VID_A}" in err and "not rewritten" in err
     assert (data_dir / "manifest.jsonl").read_bytes() == before
     assert not (data_dir / "manifest.jsonl.tmp").exists()
     for r in _manifest(data_dir):

@@ -146,7 +146,7 @@ async def test_skip_shorts_by_duration_and_tag(tmp_path):
     assert q["excluded"] == {"shorts": 2, "music": 0}
     assert q["unknown"] == {"duration": 2}
     assert any("yanger fetch-metadata" in w for w in q["warnings"])
-    assert "60" in q["detection"]["shorts"]
+    assert "180" in q["detection"]["shorts"]
     assert "2 Shorts" in res["message"]
 
 
@@ -159,7 +159,8 @@ async def test_skip_music_by_topic_and_vevo_channel(tmp_path):
     assert fetched(res) == ids("n", "x")
     q = res["queue"]
     assert q["excluded"] == {"shorts": 0, "music": 2}
-    assert q["unknown"] == {"channel": 1}
+    # n and x: no cached category (never fetched), so judged by channel name; x has none.
+    assert q["unknown"] == {"channel": 1, "category": 2}
     assert "categoryId" in q["detection"]["music"]
 
 
@@ -256,7 +257,9 @@ async def test_real_playlist_videos_outside_views_use_playlist_metadata(tmp_path
     assert fetched(res) == ids("talk")
     q = res["queue"]
     assert q["excluded"]["music"] == 1
-    assert q["unknown"] == {"channel": 1}  # 'Unknown' is the playlist cache's placeholder
+    # 'Unknown' is the playlist cache's placeholder; talk is in no imported playlist, so it
+    # has no cached category either.
+    assert q["unknown"] == {"channel": 1, "category": 1}
     assert any("not in watch history" in w for w in q["warnings"])
 
 

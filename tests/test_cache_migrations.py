@@ -104,8 +104,9 @@ def test_fresh_db_has_watch_events_at_v3(tmp_path):
     cache = PersistentCache(cache_dir=tmp_path, auto_cleanup=False)
     assert "watch_events" in _tables(cache.db_path)
     assert _user_version(cache.db_path) == PersistentCache.SCHEMA_VERSION >= 3
+    # is_music: migration 6 (roadmap 4.15).
     assert {"video_id", "watched_at", "title", "channel_title", "channel_id", "is_ad",
-            "imported_at"} == _columns(cache.db_path, "watch_events")
+            "imported_at", "is_music"} == _columns(cache.db_path, "watch_events")
 
 
 def test_v2_db_migrates_to_v3_and_rerun_is_noop(tmp_path):

@@ -137,6 +137,34 @@ def _migration_4_transcript_fts(conn) -> None:
     )
 
 
+def _migration_5_transcript_source(conn) -> None:
+    """v5 (roadmap 4.12): video_transcripts.source, the path that fetched a transcript.
+
+    'api' (youtube-transcript-api) or 'yt-dlp' (the fallback). NULL means not recorded:
+    the row was written by a yanger that did not record it, or is not a SUCCESS row.
+    Existing rows are not backfilled. Guarded add-if-absent, like migration 1.
+    """
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(video_transcripts)")}
+    if "source" not in existing:
+        conn.execute("ALTER TABLE video_transcripts ADD COLUMN source TEXT")
+
+
+def _migration_6_music_signals(conn) -> None:
+    """v6 (roadmap 4.15): YouTube's own music signals, for the backfill queue's skip_music.
+
+    virtual_videos.category_id is the API's snippet.categoryId, cached by fetch-metadata:
+    NULL = not fetched since 4.15, '' = fetched but YouTube gave none (or no longer returns
+    the video), '10' = Music. watch_events.is_music is Takeout's YouTube Music marker:
+    NULL = imported before 4.15, 0 = YouTube, 1 = YouTube Music. Existing rows are not
+    backfilled. Guarded add-if-absent, like migrations 1 and 5.
+    """
+    for table, column, decl in (("virtual_videos", "category_id", "TEXT"),
+                                ("watch_events", "is_music", "INTEGER")):
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+
 # Append new migrations here; never reorder or delete existing entries (user_version is a
 # durable index into this tuple).
 _MIGRATIONS = (
@@ -144,6 +172,8 @@ _MIGRATIONS = (
     _migration_2_quota_usage,
     _migration_3_watch_events,
     _migration_4_transcript_fts,
+    _migration_5_transcript_source,
+    _migration_6_music_signals,
 )
 
 
@@ -746,7 +776,8 @@ class PersistentCache:
     def update_or_create_virtual_playlist(self, name: str, videos: List[Dict],
                                          source: str = 'takeout',
                                          description: str = '',
-                                         merge: bool = True) -> str:
+                                         merge: bool = True,
+                                         newest_first: bool = False) -> str:
         """Update existing virtual playlist or create new one.
         
         Args:
@@ -755,7 +786,12 @@ class PersistentCache:
             source: Source of the playlist ('takeout', 'manual', etc.)
             description: Playlist description
             merge: If True, merge with existing videos. If False, replace all videos.
-            
+            newest_first: History (4.11): after a merge, re-sequence position by
+                added_at, newest first. Leave False for playlists whose stored order
+                is the person's own. Merge only: ignored when merge=False or when the
+                playlist is created, where the rows keep the order of `videos` (the
+                Takeout History parser already yields it newest first).
+
         Returns:
             Playlist ID
         """
@@ -775,10 +811,10 @@ class PersistentCache:
                     
                     # Get max position for appending
                     cursor = conn.execute("""
-                        SELECT MAX(position) FROM virtual_videos
+                        SELECT COALESCE(MAX(position), -1) FROM virtual_videos
                         WHERE playlist_id = ?
                     """, (playlist_id,))
-                    max_position = cursor.fetchone()[0] or -1
+                    max_position = cursor.fetchone()[0]
                     
                     # Add new videos; backfill empty fields of existing ones (S16)
                     new_videos_count = 0
@@ -802,7 +838,10 @@ class PersistentCache:
                                 max_position
                             ))
                             new_videos_count += 1
-                    
+
+                    resequenced = (self._resequence_newest_first(conn, playlist_id)
+                                   if newest_first else 0)
+
                     # Update video count
                     conn.execute("""
                         UPDATE virtual_playlists
@@ -816,7 +855,8 @@ class PersistentCache:
                     
                     conn.commit()
                     logger.info(f"Merged {new_videos_count} new videos into playlist '{name}'; "
-                                f"backfilled {backfilled_count} existing")
+                                f"backfilled {backfilled_count} existing; "
+                                f"re-sequenced {resequenced} rows newest first")
 
                 else:
                     # Replace mode: delete existing videos and add new ones
@@ -853,6 +893,22 @@ class PersistentCache:
             return self.import_virtual_playlist(name, videos, source, description)
     
     @staticmethod
+    def _resequence_newest_first(conn, playlist_id: str) -> int:
+        """Rewrite position 0..n-1 by added_at, newest first (4.11). Rows without
+        added_at go last; ties keep their prior order. added_at compares as text, which
+        is chronological for the UTC ISO strings the Takeout parsers produce. Returns
+        the number of rows re-sequenced."""
+        video_ids = [row[0] for row in conn.execute("""
+            SELECT video_id FROM virtual_videos WHERE playlist_id = ?
+            ORDER BY added_at IS NULL, added_at DESC, position, id
+        """, (playlist_id,))]
+        conn.executemany(
+            "UPDATE virtual_videos SET position = ?"
+            " WHERE playlist_id = ? AND video_id = ?",
+            [(i, playlist_id, vid) for i, vid in enumerate(video_ids)])
+        return len(video_ids)
+
+    @staticmethod
     def _backfill_virtual_video(conn, playlist_id: str, video: Dict) -> int:
         """Merge mode (S16): fill an existing row's empty title / channel and move added_at
         forward, never overwriting a known title (e.g. one fetch-metadata wrote) or moving
@@ -887,8 +943,10 @@ class PersistentCache:
         """Store watch events (roadmap 4.1), one row per (video_id, watched_at).
 
         Each event needs video_id, watched_at (UTC ISO seconds, or None), title,
-        channel_title, channel_id and is_ad. A re-import is idempotent: an existing row
-        is kept, and only its NULL title / channel / channel id are filled.
+        channel_title, channel_id and is_ad. is_music (roadmap 4.15, Takeout's YouTube
+        Music marker) is optional on purpose: an event without it is stored as NULL, "not
+        recorded", as every import before 4.15 was. A re-import is idempotent: an existing
+        row is kept, and only its NULL title / channel / channel id / is_music are filled.
         Returns {'new', 'existing', 'duplicate_in_batch', 'no_watched_at'}: existing counts
         keys stored before this call, duplicate_in_batch repeats of a key within `events`
         (merged into one row), and an event without a watched_at time cannot be keyed, so it
@@ -900,18 +958,21 @@ class PersistentCache:
             if e['watched_at'] is None:
                 counts['no_watched_at'] += 1
                 continue
+            is_music = e.get('is_music')
             rows.append((e['video_id'], e['watched_at'], e['title'], e['channel_title'],
-                         e['channel_id'], int(e['is_ad'])))
+                         e['channel_id'], int(e['is_ad']),
+                         None if is_music is None else int(is_music)))
         with self._connect() as conn:
             before = conn.execute("SELECT COUNT(*) FROM watch_events").fetchone()[0]
             conn.executemany("""
                 INSERT INTO watch_events
-                    (video_id, watched_at, title, channel_title, channel_id, is_ad)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (video_id, watched_at, title, channel_title, channel_id, is_ad, is_music)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(video_id, watched_at) DO UPDATE SET
                     title = COALESCE(watch_events.title, excluded.title),
                     channel_title = COALESCE(watch_events.channel_title, excluded.channel_title),
-                    channel_id = COALESCE(watch_events.channel_id, excluded.channel_id)
+                    channel_id = COALESCE(watch_events.channel_id, excluded.channel_id),
+                    is_music = COALESCE(watch_events.is_music, excluded.is_music)
             """, rows)
             after = conn.execute("SELECT COUNT(*) FROM watch_events").fetchone()[0]
             conn.commit()
@@ -1052,6 +1113,7 @@ class PersistentCache:
                     description = ?,
                     thumbnail_url = ?,
                     duration = ?,
+                    category_id = ?,
                     metadata_fetched_at = CURRENT_TIMESTAMP
                 WHERE video_id = ?
             """, (
@@ -1060,12 +1122,29 @@ class PersistentCache:
                 metadata.get('description', ''),
                 metadata.get('thumbnail_url', ''),
                 metadata.get('duration', ''),
+                # '' = fetched, no category (migration 6), so the row is not re-selected.
+                metadata.get('category_id') or '',
                 video_id
             ))
             
             conn.commit()
             return result.rowcount > 0
-    
+
+    def mark_category_unavailable(self, video_ids: List[str]) -> int:
+        """Set category_id to '' (fetched, YouTube gave none) where it is still NULL, for
+        ids a successful videos.list did not return (deleted or private). Without it a video
+        fetched before migration 6 is re-selected by every fetch-metadata run. A video never
+        fetched is still re-selected (its metadata_fetched_at stays NULL), as before.
+        Returns the number of rows changed."""
+        if not video_ids:
+            return 0
+        with self._connect() as conn:
+            result = conn.execute(
+                f"UPDATE virtual_videos SET category_id = '' WHERE category_id IS NULL "
+                f"AND video_id IN ({','.join('?' * len(video_ids))})", list(video_ids))
+            conn.commit()
+            return result.rowcount
+
     def get_virtual_videos_without_metadata(self, playlist_id: Optional[str] = None, 
                                            limit: Optional[int] = None,
                                            since_date: Optional[datetime] = None) -> List[str]:
@@ -1083,10 +1162,14 @@ class PersistentCache:
             query = """
                 SELECT DISTINCT video_id 
                 FROM virtual_videos 
-                WHERE (title IS NULL OR title = '' OR metadata_fetched_at IS NULL)
+                WHERE (title IS NULL OR title = '' OR metadata_fetched_at IS NULL
+                       OR category_id IS NULL)
             """
             # metadata_fetched_at too: a JSON-history import arrives titled but without
             # description / thumbnail / duration (and maybe a locale-prefixed title).
+            # category_id too (roadmap 4.15): a row fetched before migration 6 has no
+            # category, and this is the only way it gains one. Cost: one re-fetch of each
+            # such video, 1 quota unit per 50 ids.
             params = []
             
             if playlist_id:
@@ -1239,7 +1322,8 @@ class PersistentCache:
                 'language': row['language'],
                 'fetched_at': row['fetched_at'],
                 'auto_generated': bool(row['auto_generated']),
-                'fetch_status': row['fetch_status']
+                'fetch_status': row['fetch_status'],
+                'source': row['source'],
             }
 
     def get_transcript_statuses(self, video_ids: List[str]) -> Dict[str, str]:
@@ -1256,7 +1340,8 @@ class PersistentCache:
 
     def cache_transcript(self, video_id: str, transcript_text: Optional[bytes],
                         transcript_json: Optional[str], language: Optional[str],
-                        auto_generated: bool, fetch_status: str) -> None:
+                        auto_generated: bool, fetch_status: str,
+                        source: Optional[str] = None) -> None:
         """Cache a transcript for a video.
 
         Args:
@@ -1266,13 +1351,14 @@ class PersistentCache:
             language: Language code
             auto_generated: Whether transcript is auto-generated
             fetch_status: 'SUCCESS', 'NOT_AVAILABLE', or 'ERROR'
+            source: 'api' / 'yt-dlp', the path that fetched it; None = not recorded
         """
         with self._connect() as conn:
             conn.execute("""
                 INSERT OR REPLACE INTO video_transcripts
                 (video_id, transcript_text, transcript_json, language,
-                 fetched_at, auto_generated, fetch_status)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                 fetched_at, auto_generated, fetch_status, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 video_id,
                 transcript_text,
@@ -1280,7 +1366,8 @@ class PersistentCache:
                 language,
                 datetime.now().isoformat(),
                 auto_generated,
-                fetch_status
+                fetch_status,
+                source,
             ))
             conn.commit()
 
@@ -1608,8 +1695,9 @@ class PersistentCache:
         Row keys, in order: video_id, title, channel, watched_at (ascending, ad impressions
         excluded), transcript_sha256 (of transcript_json as UTF-8, i.e. of the exported
         <id>.json), language, auto_generated, fetched_at (the video_transcripts column,
-        which the FTS staleness check compares), source. source is always None: the cache
-        does not record whether the api or yt-dlp fetched a transcript.
+        which the FTS staleness check compares), source ('api' / 'yt-dlp', the path that
+        fetched it; None = not recorded: written by a yanger that did not record it, e.g.
+        before roadmap 4.12. Not backfilled: fetched_at cannot date a row reliably).
         title / channel come from the most stable source first (latest watch event, then
         imported playlists, then the 7-day playlist cache without its 'Untitled' /
         'Unknown' placeholders), so a line does not change when a playlist cache expires.
@@ -1654,14 +1742,15 @@ class PersistentCache:
                               AND NULLIF(v.channel_title, '') IS NOT NULL
                               AND v.channel_title != 'Unknown'
                             ORDER BY v.playlist_item_id LIMIT 1)) AS channel,
-                       t.transcript_json, t.language, t.auto_generated, t.fetched_at
+                       t.transcript_json, t.language, t.auto_generated, t.fetched_at,
+                       t.source
                 FROM video_transcripts t
                 WHERE t.fetch_status = 'SUCCESS' AND NULLIF(t.transcript_json, '') IS NOT NULL
                 ORDER BY t.video_id
             """)
             rows = []
             for (video_id, title, channel, transcript_json, language, auto_generated,
-                 fetched_at) in cursor:
+                 fetched_at, source) in cursor:
                 try:
                     _segments_from_json(transcript_json)
                 except (ValueError, KeyError, TypeError):
@@ -1676,7 +1765,7 @@ class PersistentCache:
                     'language': language,
                     'auto_generated': bool(auto_generated),
                     'fetched_at': fetched_at,
-                    'source': None,
+                    'source': source,
                 })
         counts['rows'] = len(rows)
         return rows, counts
@@ -1693,15 +1782,19 @@ class PersistentCache:
 
         Per manifest row: the file must exist ('missing_file'), match the row's sha256
         ('hash_mismatch') and be UTF-8 ('bad_encoding'). An existing SUCCESS row with the
-        same JSON, language, auto_generated, fetched_at and text is 'unchanged'. A differing
-        SUCCESS or a NOT_AVAILABLE row is a 'conflict' and stays untouched unless overwrite
-        ('overwritten'); no row, or a transient one should_refetch() would replace
-        (ERROR / IP_BLOCKED), is 'imported'. The row and its full-text index are written in
+        same JSON, language, auto_generated, fetched_at and text is 'unchanged' when the
+        row's source is null (not recorded: it never erases a recorded one, even with
+        overwrite) or equal; a recorded source that differs from the cache's, null included,
+        makes it a 'conflict' (overwrite writes it). A
+        differing SUCCESS or a NOT_AVAILABLE row is a 'conflict' and stays untouched unless
+        overwrite ('overwritten'); no row, or a transient one should_refetch() would
+        replace (ERROR / IP_BLOCKED), is 'imported'. The row and its full-text index are written in
         one transaction. A JSON that is not a transcript is still imported as it was (its
         hash matched), with FTS error 'bad_json' and its text from <id>.txt when export
         wrote one (not hash-checked), and counted. A line that does not parse, lacks a key,
-        has a wrong-typed field or a video_id that is not [A-Za-z0-9_-]+ is
-        'bad_manifest_line'; a transcripts/*.json the manifest does not list is 'unlisted'.
+        has a wrong-typed field, a source other than null / 'api' / 'yt-dlp', or a video_id
+        that is not [A-Za-z0-9_-]+ is 'bad_manifest_line'; a transcripts/*.json the
+        manifest does not list is 'unlisted'.
         Valid rows are imported whatever else fails.
         Returns ({kind: count} for every kind, [(video_id or 'line N', kind)] per problem).
         Raises FileNotFoundError when the manifest is absent.
@@ -1726,12 +1819,13 @@ class PersistentCache:
                     row = json.loads(line)
                     vid = row['video_id']
                     expected = (row['transcript_sha256'], row['language'],
-                                row['auto_generated'], row['fetched_at'])
-                    sha256, language, auto_generated, fetched_at = expected
+                                row['auto_generated'], row['fetched_at'], row['source'])
+                    sha256, language, auto_generated, fetched_at, source = expected
                     if not (isinstance(vid, str) and self._MANIFEST_VIDEO_ID.fullmatch(vid)
                             and isinstance(sha256, str) and isinstance(auto_generated, bool)
                             and all(v is None or isinstance(v, str)
-                                    for v in (language, fetched_at))):
+                                    for v in (language, fetched_at))
+                            and source in (None, 'api', 'yt-dlp')):
                         raise ValueError("wrong-typed field or video_id")
                 except (ValueError, KeyError, TypeError):
                     problem(f"line {line_no}", 'bad_manifest_line')
@@ -1762,13 +1856,15 @@ class PersistentCache:
                 conn.execute("BEGIN IMMEDIATE")
                 old = conn.execute(
                     "SELECT fetch_status, transcript_json, language, auto_generated, "
-                    "fetched_at, transcript_text FROM video_transcripts WHERE video_id = ?",
-                    (vid,)).fetchone()
+                    "fetched_at, transcript_text, source FROM video_transcripts "
+                    "WHERE video_id = ?", (vid,)).fetchone()
                 old_text = (None if old is None or old[5] is None
                             else TranscriptFetcher.decompress_transcript(old[5]))
+                # A null source ("not recorded") never contradicts a recorded one.
                 if old is not None and old[0] == 'SUCCESS' \
                         and (old[1], old[2], bool(old[3]), old[4], old_text) \
-                        == (transcript_json, language, auto_generated, fetched_at, plain):
+                        == (transcript_json, language, auto_generated, fetched_at, plain) \
+                        and source in (None, old[6]):
                     conn.rollback()
                     counts['unchanged'] += 1
                     continue
@@ -1781,9 +1877,10 @@ class PersistentCache:
                 conn.execute("""
                     INSERT OR REPLACE INTO video_transcripts
                     (video_id, transcript_text, transcript_json, language,
-                     fetched_at, auto_generated, fetch_status)
-                    VALUES (?, ?, ?, ?, ?, ?, 'SUCCESS')
-                """, (vid, text, transcript_json, language, fetched_at, auto_generated))
+                     fetched_at, auto_generated, fetch_status, source)
+                    VALUES (?, ?, ?, ?, ?, ?, 'SUCCESS', ?)
+                """, (vid, text, transcript_json, language, fetched_at, auto_generated,
+                      source))
                 # Same transaction: an overwrite with an unchanged fetched_at would
                 # otherwise keep the old segments searchable.
                 self._write_segment_index(conn, vid, fetched_at, segments, error)

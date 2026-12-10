@@ -478,6 +478,20 @@ Each table is a SQL view in the cache db (`view_videos`, `view_watches`,
 `view_channels`), created when yanger opens the cache, so you can also query them
 directly with `sqlite3 ~/.cache/yanger/cache.db`.
 
+### Watch digest (`yanger digest`)
+
+```bash
+yanger digest                          # last 30 days, Markdown on stdout
+yanger digest --since 2w -n 5 -o digest.md
+```
+
+A Markdown report built on the tables above: watches, videos, channels, estimated hours,
+top channels, most-watched videos, new channels and transcript coverage. `--since` takes
+a span (30d, 2w, 6m, 1y) or an ISO date. Hours count each watch as one full play (Takeout
+records no watch length); watches with no known duration are counted aside (`yanger
+fetch-metadata` fills durations). Topic clusters, notable claims and questions to revisit
+need saved per-video analyses (roadmap 4.6) and are not in it yet.
+
 ### Automated Data Sync (`yanger sync`)
 
 `yanger sync` is the automated version of the Takeout import above: it drives Google
@@ -642,7 +656,7 @@ async def connect_yanger():
 | `query_table` | Query the `yanger table` tables (videos, watches, channels) from the cache; no auth, at most 500 rows |
 | `corpus_stats` | Videos by transcript status, coverage, fetch queue, failures by kind, watch-history totals |
 | `get_transcript_segment` | Cached caption segments of one video between two timestamps |
-| `list_watch_events` | Watches newest first, filtered by `since` (ISO date/time) and `channel` |
+| `list_watch_events` | Watches newest first, filtered by `since` (ISO date/time or relative, e.g. 30d) and `channel` |
 | `get_video` | One video's metadata, transcript status and watch times in one call |
 | `find_duplicates` | Find duplicate videos |
 | `analyze_playlist` | Get playlist statistics |
@@ -662,12 +676,19 @@ analyses yet; they join it when roadmap 4.6 adds the analyses store.
 opt in. `order_by: "recent"` puts the newest watch first; `"score"` ranks by recency (halves every
 90 days) + rewatches (capped at 5 watches) + channel affinity (watched videos of the channel), each
 0..1, from the watch history `yanger takeout` imports. `filter: ["skip_shorts", "skip_music"]`
-skips Shorts (cached duration <= 60 s, or `#shorts` in the title) and music (channel name ending
-in ` - Topic` or `VEVO`; YouTube's category is not cached). `pin_channel` fetches one channel first.
+skips Shorts (cached duration <= 180 s, YouTube's Shorts limit since October 2024, or `#shorts`
+in the title; this also skips other videos of 3 minutes or less) and music (roadmap 4.15: YouTube
+category 10, Music, as `yanger fetch-metadata` caches it; a cached category decides on its own.
+Without one, a non-ad watch that Takeout marks as YouTube Music, or a channel name ending in
+` - Topic` or `VEVO`). `pin_channel` fetches one channel first.
 Skipped videos are counted in the result's `queue.excluded`, never fetched; videos that cannot be
-judged (no cached duration: run `yanger fetch-metadata`; no channel) are kept, counted in
-`queue.unknown` and named in `queue.warnings`, which also says when watch history is empty or a
-pin matched nothing. Counts cover the videos the call may fetch (every video with
+judged (no cached duration: run `yanger fetch-metadata`; no cached category; no channel and no
+category) are kept, counted in `queue.unknown` and named in `queue.warnings`, which also says when
+watch history is empty or a pin matched nothing. The category warning says which videos
+`fetch-metadata` can fix: it caches categories only for watch history and imported playlists, and
+not for a video YouTube no longer returns. After upgrading, the first `fetch-metadata` (and the
+TUI's metadata fetch) re-fetches every video fetched before 4.15, once, to cache its category
+(1 quota unit per 50 videos); the Takeout marker is stored from the next `yanger takeout` import. Counts cover the videos the call may fetch (every video with
 `skip_cached: false`). The daily-transcripts job (`scripts/daily-transcripts/run.sh`) uses `score`
 with both filters, and stops ("backfill complete") once only Shorts and music lack a transcript.
 

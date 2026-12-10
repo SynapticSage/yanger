@@ -46,6 +46,9 @@ class TranscriptData:
     auto_generated: bool
     segments: List[TranscriptSegment]
     fetched_at: str  # ISO 8601 timestamp
+    # 'api' / 'yt-dlp': the path that fetched it (set by TranscriptFetcher.fetch_transcript).
+    # Not part of to_dict, so the transcript JSON and its sha256 are unchanged.
+    source: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -133,6 +136,7 @@ class TranscriptFetcher:
         yt-dlp is tried whenever the API does not succeed. Its answer wins when it is
         definite (SUCCESS, or NOT_AVAILABLE: it read the video and found no captions);
         if yt-dlp itself errors, the API's status is returned and the failure logged.
+        A SUCCESS result's ``source`` names the path that fetched it: 'api' or 'yt-dlp'.
 
         Returns:
             Tuple of (TranscriptData, status) where status is:
@@ -140,10 +144,14 @@ class TranscriptFetcher:
         """
         result, status = self._fetch_via_api(video_id)
         self.last_attempts = [("api", status)]
+        if status == 'SUCCESS' and result is not None:
+            result.source = "api"
         if status == 'SUCCESS' or not self.ytdlp_path:
             return result, status
         fb_result, fb_status = fetch_via_ytdlp(video_id, self.ytdlp_path)
         self.last_attempts.append(("yt-dlp", fb_status))
+        if fb_status == 'SUCCESS' and fb_result is not None:
+            fb_result.source = "yt-dlp"
         if fb_status == 'SUCCESS' or fb_status in TERMINAL_TRANSCRIPT_STATUSES:
             logger.info(f"yt-dlp fallback for {video_id}: {fb_status} (API said {status})")
             return fb_result, fb_status
@@ -419,7 +427,7 @@ def fetch_and_cache_transcript(fetcher: "TranscriptFetcher", cache, video_id: st
     cache⇄fetcher import cycle.
 
     Returns ``(TranscriptData | None, status)``:
-      - ``SUCCESS`` + data: transcript compressed/json/language cached, then its segments
+      - ``SUCCESS`` + data: transcript compressed/json/language/source cached, then its segments
         written to the full-text index; returns ``(data, 'SUCCESS')``.
       - terminal (``NOT_AVAILABLE``): status cached with no body; returns ``(None, status)``.
       - transient (``IP_BLOCKED`` / ``ERROR...``): NOT cached (retryable); returns ``(None, status)``.
@@ -436,6 +444,7 @@ def fetch_and_cache_transcript(fetcher: "TranscriptFetcher", cache, video_id: st
             language=data.language,
             auto_generated=data.auto_generated,
             fetch_status='SUCCESS',
+            source=data.source,
         )
         # Full-text index (roadmap 4.4), one row per segment. A failure here raises; the
         # transcript is already cached, and the next search re-indexes it.
