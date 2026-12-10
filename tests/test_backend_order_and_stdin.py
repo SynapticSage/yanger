@@ -68,6 +68,26 @@ async def test_auto_fabric_failure_does_not_fall_back_to_sampling(tmp_path, patt
     assert cb.calls == []
 
 
+async def test_auto_fabric_failure_names_sampling_when_client_supports_it(tmp_path, patterns):
+    """Fabric first must not hide the other backend: its error points at backend='sampling'."""
+    with _fabric(True), patch("subprocess.run") as run:
+        run.return_value = MagicMock(returncode=1, stdout="", stderr="no API key")
+        out = await _call(_server(tmp_path), Recorder(), "fabric_analyze",
+                          {"video_id": VID1, "pattern": "extract_wisdom"})
+    assert out["error"] == "fabric_error"
+    assert out["message"].startswith("no API key")
+    assert "backend='sampling'" in out["message"]
+
+
+async def test_fabric_failure_without_sampling_client_has_no_sampling_hint(tmp_path, patterns):
+    with _fabric(True), patch("subprocess.run") as run:
+        run.return_value = MagicMock(returncode=1, stdout="", stderr="no API key")
+        out = await _call(_server(tmp_path), None, "fabric_analyze",
+                          {"video_id": VID1, "pattern": "extract_wisdom"})
+    assert out["error"] == "fabric_error"
+    assert "sampling" not in out["message"]
+
+
 async def test_backend_description_says_fabric_first(tmp_path):
     async with create_connected_server_and_client_session(_server(tmp_path).server) as client:
         tools = {x.name: x for x in (await client.list_tools()).tools}

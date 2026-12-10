@@ -8,7 +8,8 @@ binary or API key.
 
 Load-bearing guarantees pinned here:
 - ``backend=auto`` uses local Fabric when it is installed, else the client's model when it
-  declares sampling, else a clear ``fabric_not_installed`` error naming both remedies (0.16). Never a silent empty success.
+  declares sampling, else a clear ``fabric_not_installed`` error naming both remedies (0.16).
+  Never a silent empty success.
 - A chosen backend that then fails reports that backend's error; there is no cross-fallback.
 - The capability probe fails closed on SDKs/clients that predate sampling or send odd shapes.
 
@@ -154,8 +155,8 @@ async def test_no_model_sends_no_model_preferences(tmp_path, patterns):
 
 # ---- (d) precedence under auto -----------------------------------------------------------
 
-async def test_auto_falls_back_to_local_fabric_when_client_lacks_sampling(tmp_path, patterns):
-    """Keeps the local-Fabric path: a client without sampling runs the subprocess as before."""
+async def test_auto_uses_local_fabric_with_non_sampling_client(tmp_path, patterns):
+    """Local Fabric is auto's first choice (0.16); a client without sampling runs it as before."""
     with _fabric(True), patch("subprocess.run") as run:
         run.return_value = MagicMock(returncode=0, stdout="# Local", stderr="")
         out = await _call(_server(tmp_path), None, "fabric_analyze",

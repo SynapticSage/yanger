@@ -3521,9 +3521,11 @@ class YangerMCPServer:
             )
 
             if process.returncode != 0:
+                hint = (" Or pass backend='sampling' to run the pattern on this MCP client's "
+                        "model." if self._sampling_context() is not None else "")
                 return {
                     "error": "fabric_error",
-                    "message": process.stderr or "Fabric command failed",
+                    "message": (process.stderr or "Fabric command failed") + hint,
                     "pattern": pattern,
                     "video_id": video_id,
                 }
