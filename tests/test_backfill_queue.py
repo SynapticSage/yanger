@@ -366,3 +366,25 @@ async def test_run_sh_remaining_excludes_what_the_batch_skips(tmp_path):
     assert remaining() == "1"
     await fetch(srv, pid, filter=["skip_shorts", "skip_music"])
     assert remaining() == "0"
+
+
+def test_run_sh_finds_history_id_without_sign_in(tmp_path):
+    """run.sh reads the History playlist id from the cache for the prompt, so the nightly
+    model needs no YouTube sign-in to find it (every run 2026-12-07..13 failed there)."""
+    script = (Path(__file__).parents[1] / "scripts/daily-transcripts/run.sh").read_text()
+    lookup = re.search(r"^history_id=.*?\n.*?\n.*?\n.*?\n", script, re.M | re.S).group(0)
+    cache = PersistentCache(cache_dir=tmp_path)
+
+    def run():
+        return subprocess.run(
+            ["bash", "-c", f'set -euo pipefail\nfail() {{ echo "FAILED: $*"; exit 1; }}\n'
+                           f'{lookup}echo "$history_id"'],
+            env={**os.environ, "CACHE_DB": str(cache.db_path)}, capture_output=True, text=True)
+
+    missing = run()
+    assert missing.returncode == 1 and "found: none" in missing.stdout
+    pid = cache.import_virtual_playlist(name="History (Imported)", source="takeout",
+                                        videos=[{"video_id": "aaaaaaaaaaa"}])
+    found = run()
+    assert found.returncode == 0, found.stdout + found.stderr
+    assert found.stdout.strip() == f"virtual_{pid.removeprefix('virtual_')}"

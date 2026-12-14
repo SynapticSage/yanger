@@ -3,10 +3,13 @@
 # (~/Library/LaunchAgents/local.yanger.daily-transcripts.plist; log in
 # ~/Library/Logs/yanger/daily-transcripts.log).
 #
-#  1. A model (claude -p, Sonnet) uses ONLY yanger's MCP tools to find the imported
-#     watch history, work out which videos already have transcripts, and fetch the
-#     next 15 by priority score (recency, rewatches, channel affinity; roadmap 4.7),
-#     Shorts and music skipped. This doubles as a test of a model using the MCP.
+#  1. A model (claude -p, Sonnet) uses ONLY yanger's MCP tools to fetch the next 15
+#     transcripts of the imported watch history by priority score (recency, rewatches,
+#     channel affinity; roadmap 4.7), Shorts and music skipped. This script looks up the
+#     History playlist id in the cache and gives it to the model: finding it through
+#     list_playlists needs the YouTube sign-in, which the fetch itself does not, and
+#     every run from 2026-12-07 to 12-13 failed on that lookup alone. This doubles as a
+#     test of a model using the MCP.
 #  2. This script checks the result itself (cache row counts), never trusting the
 #     model's report, and fails loudly (macOS notification + exit 1) on no progress.
 #  3. New transcripts are exported to data/transcripts/ (stale exports, whose cache row
@@ -62,18 +65,22 @@ if [ "$left" -eq 0 ]; then
     exit 0
 fi
 before=$(final_count)
+history_id=$(sqlite3 "$CACHE_DB" "SELECT 'virtual_' || id FROM virtual_playlists \
+    WHERE title = 'History (Imported)' AND is_active = 1")
+[ -n "$history_id" ] && [ "$(wc -l <<<"$history_id")" -eq 1 ] ||
+    fail "expected one active 'History (Imported)' playlist in $CACHE_DB, found: ${history_id:-none}"
 
 PROMPT="You can use yanger's MCP tools, which manage a person's YouTube library. \
-Task: grow their local transcript collection from their watch history. Find the \
-imported watch-history playlist ('History (Imported)'). Call batch_fetch_transcripts \
-on it once, with limit $BATCH, order_by \"score\" and filter $FILTERS: \
+Task: grow their local transcript collection from their watch history, the imported \
+playlist 'History (Imported)', id $history_id. Call batch_fetch_transcripts on that \
+id once, with limit $BATCH, order_by \"score\" and filter $FILTERS: \
 it skips videos that already have a transcript and fetches the highest-priority rest. \
 Finish with a short report: the video IDs you fetched, any failures with their \
 reasons, how many videos in the history still lack a transcript, and the result's \
 queue counts (excluded, unknown) and every queue warning."
 MCP_CONFIG="{\"mcpServers\":{\"yanger\":{\"command\":\"$REPO/.venv/bin/yanger\",\"args\":[\"mcp\"]}}}"
-ALLOWED="mcp__yanger__list_playlists,mcp__yanger__get_playlist,mcp__yanger__list_videos,\
-mcp__yanger__batch_fetch_transcripts,mcp__yanger__get_transcript"
+# Only tools that need no YouTube sign-in.
+ALLOWED="mcp__yanger__batch_fetch_transcripts,mcp__yanger__get_transcript"
 
 # Neutral cwd: keep this repo's hooks and CLAUDE.md out of the test run. No built-in
 # tools (--tools ""); only the read/transcript MCP tools are allowed.
