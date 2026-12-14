@@ -14,7 +14,7 @@ import sqlite3
 import logging
 import subprocess
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
@@ -496,6 +496,63 @@ def takeout(ctx, paths, merge, verbose):
         console.print(f"\n[red]Watch history only partly read: {history_unread} watch row(s) "
                       f"in an unrecognized layout (unrecognized_row).[/red]")
         sys.exit(1)
+
+
+@cli.command(name='history-add')
+@click.argument('videos', nargs=-1)
+@click.option('--from-json', 'json_path', type=click.Path(exists=True, dir_okay=False),
+              help='A youtube.com/feed/history scrape (the youtube-history-sync skill writes it)')
+def history_add(videos, json_path):
+    """Add watched videos to History (Imported) without a Takeout export.
+
+    VIDEOS are ids or watch URLs, recorded as watched now. --from-json reads a scrape of
+    youtube.com/feed/history, dated by its day headings. New videos go to the top of
+    History; a video already there moves up if this watch is newer. No watch events are
+    written (a day heading is not a watch time; see browser_history.py).
+
+    \b
+    Examples:
+        yanger history-add drOg1MMECHI
+        yanger history-add --from-json history-scrape.json
+    """
+    from .browser_history import HISTORY_PLAYLIST, scrape_to_videos
+    from .models import is_valid_video_id
+
+    if not videos and not json_path:
+        raise click.UsageError("Give video ids or URLs, or --from-json.")
+    rows, counts = [], {}
+    if json_path:
+        try:
+            rows, counts = scrape_to_videos(json.loads(Path(json_path).read_text()))
+        except (ValueError, KeyError, TypeError) as e:
+            console.print(f"[red]Scrape not imported, nothing written: {e!r}[/red]")
+            sys.exit(1)
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    for arg in videos:
+        match = re.search(r'(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})', arg)
+        vid = match.group(1) if match else arg
+        if not is_valid_video_id(vid):
+            console.print(f"[red]Not a video id or watch URL: {arg}[/red]")
+            sys.exit(1)
+        rows.insert(0, {'video_id': vid, 'title': None, 'channel': None, 'added_at': now})
+
+    cache = PersistentCache()
+    existing = cache.get_virtual_playlist_by_name(HISTORY_PLAYLIST)
+    before = ({v['video_id'] for v in cache.get_virtual_videos(existing['id'])}
+              if existing else set())
+    cache.update_or_create_virtual_playlist(
+        name=HISTORY_PLAYLIST, videos=rows, source='browser',
+        description=existing['description'] if existing else
+        'Watch history added from the browser and by hand',
+        merge=True, newest_first=True)
+    new = len({r['video_id'] for r in rows} - before)
+    console.print(f"History (Imported): {new} new, {len(rows) - new} already there "
+                  f"(moved up where this watch is newer)")
+    if counts.get('repeated'):
+        console.print(f"  {counts['repeated']} listed again on an older day: kept the newest")
+    if counts.get('shorts_skipped'):
+        console.print(f"[yellow]  {counts['shorts_skipped']} Shorts on the page were not "
+                      f"added[/yellow]")
 
 
 # --- YouTube data sync (Puppeteer-assisted Takeout) -------------------------

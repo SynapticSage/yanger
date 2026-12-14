@@ -96,7 +96,11 @@ Takeout-3/YouTube and YouTube Music/videos
 Takeout-4/YouTube and YouTube Music
 data/
 journal
-.claude/
+# .claude/ is local tooling, except skills that are part of yanger itself.
+.claude/*
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/youtube-history-sync/
 
 # Oxen data-versioning repo (tracks data/ only; see .oxenignore)
 .oxen/
