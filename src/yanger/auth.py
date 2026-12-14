@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 from typing import Optional
 
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -118,17 +119,19 @@ class YouTubeAuth:
                 try:
                     logger.info("Refreshing authentication token...")
                     self.creds.refresh(Request())
-                except Exception as e:
-                    # Token refresh failed - likely revoked or expired
-                    logger.warning("Token refresh failed: %s", e)
+                except RefreshError as e:
+                    # Google answered and refused the refresh token. Only a final
+                    # refusal (revoked, expired: invalid_grant) makes the file useless;
+                    # a retryable one (a 5xx at Google) keeps it, like a network error.
+                    if getattr(e, "retryable", False):
+                        raise
+                    logger.warning("Token refresh refused: %s", e)
                     logger.warning("Removing invalid token and starting new authentication...")
-
-                    # Delete the invalid token file
                     if os.path.exists(self.token_file):
                         os.remove(self.token_file)
-
-                    # Clear credentials to trigger new OAuth flow
                     self.creds = None
+                # Any other failure (no network, DNS, an IP block) says nothing about the
+                # token: it propagates and token.json stays for the next run.
             
             # If still no valid credentials, start OAuth flow
             if not self.creds or not self.creds.valid:
