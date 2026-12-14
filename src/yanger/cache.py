@@ -1133,16 +1133,18 @@ class PersistentCache:
             return result.rowcount > 0
 
     def mark_category_unavailable(self, video_ids: List[str]) -> int:
-        """Set category_id to '' (fetched, YouTube gave none) where it is still NULL, for
-        ids a successful videos.list did not return (deleted or private). Without it a video
-        fetched before migration 6 is re-selected by every fetch-metadata run. A video never
-        fetched is still re-selected (its metadata_fetched_at stays NULL), as before.
-        Returns the number of rows changed."""
+        """Record ids a successful videos.list did not return (deleted or private) as asked
+        and empty: category_id '' where NULL, metadata_fetched_at now where NULL. Without
+        both, get_virtual_videos_without_metadata re-selects them on every fetch-metadata run
+        and every TUI auto-fetch (which then looped on the same ids, 2026-12-13). A title
+        already known (e.g. from Takeout) is kept. Returns the number of rows changed."""
         if not video_ids:
             return 0
         with self._connect() as conn:
             result = conn.execute(
-                f"UPDATE virtual_videos SET category_id = '' WHERE category_id IS NULL "
+                f"UPDATE virtual_videos SET category_id = COALESCE(category_id, ''), "
+                f"metadata_fetched_at = COALESCE(metadata_fetched_at, CURRENT_TIMESTAMP) "
+                f"WHERE (category_id IS NULL OR metadata_fetched_at IS NULL) "
                 f"AND video_id IN ({','.join('?' * len(video_ids))})", list(video_ids))
             conn.commit()
             return result.rowcount
@@ -1164,11 +1166,12 @@ class PersistentCache:
             query = """
                 SELECT DISTINCT video_id 
                 FROM virtual_videos 
-                WHERE (title IS NULL OR title = '' OR metadata_fetched_at IS NULL
-                       OR category_id IS NULL)
+                WHERE (metadata_fetched_at IS NULL OR category_id IS NULL)
             """
-            # metadata_fetched_at too: a JSON-history import arrives titled but without
-            # description / thumbnail / duration (and maybe a locale-prefixed title).
+            # Not "no title": a video YouTube no longer returns keeps an empty title, and
+            # mark_category_unavailable records it as asked instead. A never-fetched row has
+            # no metadata_fetched_at whatever its title: a JSON-history import arrives titled
+            # but without description / thumbnail / duration (and maybe a locale-prefixed title).
             # category_id too (roadmap 4.15): a row fetched before migration 6 has no
             # category, and this is the only way it gains one. Cost: one re-fetch of each
             # such video, 1 quota unit per 50 ids.

@@ -11,7 +11,7 @@ import random
 import sqlite3
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, List
+from typing import Dict, Optional, List
 import logging
 
 from textual.app import App, ComposeResult
@@ -584,12 +584,16 @@ class YouTubeRangerApp(App):
         self._cache.invalidate_playlists_cache()
         await self.load_playlists(force_refresh=True)
     
-    async def load_playlist_videos(self, playlist: Playlist, force_refresh: bool = False) -> None:
+    async def load_playlist_videos(self, playlist: Playlist, force_refresh: bool = False,
+                                   auto_fetch: bool = True) -> None:
         """Load videos for a specific playlist.
         
         Args:
             playlist: Playlist to load videos for
             force_refresh: Force refresh from API even if cached
+            auto_fetch: For a virtual playlist, start one metadata batch. The reloads
+                after a metadata fetch pass False, so a fetch never starts another
+                (each reload used to, and on videos YouTube no longer has, that looped).
         """
         # Track the selected playlist for ALL types up-front. Every branch below
         # (virtual / WL / HL / cached) returns early, so setting it here is the
@@ -608,16 +612,12 @@ class YouTubeRangerApp(App):
                     virtual_id = playlist.id.replace("virtual_", "")
                     videos_data = self._cache.get_virtual_videos(virtual_id)
                     
-                    # Track videos without metadata for auto-fetch
-                    videos_without_metadata = []
-                    
                     # Convert to Video objects
                     self.current_videos = []
                     for v in videos_data:
                         # Use video ID as fallback if title is empty
                         title = (v.get('title') or '').strip()
                         if not title:
-                            videos_without_metadata.append(v['video_id'])
                             title = f"[Video: {v['video_id']}]"
                         
                         channel = (v.get('channel_title') or '').strip()
@@ -646,19 +646,20 @@ class YouTubeRangerApp(App):
                             "Virtual"
                         )
                     
-                    # Auto-fetch metadata if enabled and there are videos without metadata
-                    if videos_without_metadata and self.settings.cache.auto_fetch_metadata:
-                        # Limit to first batch to avoid high quota usage
-                        batch_size = min(len(videos_without_metadata), self.settings.cache.auto_fetch_batch_size)
-                        if batch_size > 0:
+                    # One metadata batch per open, chosen by the cache's rule (never asked,
+                    # or no category), so videos YouTube no longer has are not asked again.
+                    # Without the API (not signed in) nothing is promised.
+                    if (auto_fetch and self.api_client
+                            and self.settings.cache.auto_fetch_metadata):
+                        batch = self._cache.get_virtual_videos_without_metadata(
+                            playlist_id=virtual_id,
+                            limit=self.settings.cache.auto_fetch_batch_size)
+                        if batch:
                             self.notify(
-                                f"Auto-fetching metadata for {batch_size} videos (press 'M' to fetch all)...",
+                                f"Auto-fetching metadata for {len(batch)} videos (press 'M' to fetch all)...",
                                 timeout=3
                             )
-                            # Run metadata fetch in background
-                            self.call_later(self._auto_fetch_metadata_batch, 
-                                          videos_without_metadata[:batch_size], 
-                                          virtual_id)
+                            self.call_later(self._auto_fetch_metadata_batch, batch, virtual_id)
                     
                     self.notify(f"Loaded {len(self.current_videos)} videos from {escape_markup(playlist.title)}", timeout=2)
                     return
@@ -1632,12 +1633,16 @@ class YouTubeRangerApp(App):
             for video_data in videos_data:
                 if self._cache.update_virtual_video_metadata(video_data['video_id'], video_data):
                     updated_count += 1
+            gone = self._mark_not_returned(video_ids, videos_data)
             
             # Reload current playlist to show updated titles
-            await self.load_playlist_videos(self.current_playlist, force_refresh=False)
+            await self.load_playlist_videos(self.current_playlist, force_refresh=False,
+                                            auto_fetch=False)
             
             self.notify(
-                f"Successfully updated {updated_count} videos! Quota remaining: {self.api_client.get_quota_remaining()}/10000",
+                f"Successfully updated {updated_count} videos"
+                f"{f', {gone} no longer on YouTube' if gone else ''}! "
+                f"Quota remaining: {self.api_client.get_quota_remaining()}/10000",
                 severity="success",
                 timeout=5
             )
@@ -1665,21 +1670,33 @@ class YouTubeRangerApp(App):
             for video_data in videos_data:
                 if self._cache.update_virtual_video_metadata(video_data['video_id'], video_data):
                     updated_count += 1
+            gone = self._mark_not_returned(video_ids, videos_data)
             
             # Reload current playlist to show updated titles if still viewing same playlist
             if (self.current_playlist and 
                 self.current_playlist.id == f"virtual_{virtual_id}"):
-                await self.load_playlist_videos(self.current_playlist, force_refresh=False)
+                await self.load_playlist_videos(self.current_playlist, force_refresh=False,
+                                                auto_fetch=False)
                 
                 self.notify(
-                    f"Auto-fetched metadata for {updated_count} videos",
+                    f"Auto-fetched metadata for {updated_count} videos"
+                    f"{f'; {gone} no longer on YouTube' if gone else ''}",
                     severity="success",
                     timeout=2
                 )
             
         except Exception as e:
             logger.error(f"Error auto-fetching metadata: {e}")
-            # Don't notify on auto-fetch errors to avoid annoying the user
+            self.notify(f"Metadata auto-fetch failed: {escape_markup(str(e))}",
+                        severity="warning", timeout=4)
+
+    def _mark_not_returned(self, asked: List[str], answered: List[Dict]) -> int:
+        """Record the ids a successful videos.list did not return (deleted or private), so
+        no metadata fetch asks for them again. Returns how many there were."""
+        returned = {v['video_id'] for v in answered}
+        missing = [vid for vid in asked if vid not in returned]
+        self._cache.mark_category_unavailable(missing)
+        return len(missing)
     
     def on_marks_changed(self, message: MarksChanged) -> None:
         """Handle marks changed message."""
