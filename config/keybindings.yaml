@@ -51,6 +51,7 @@
 # copy: "y y"
 # yank_name: "y n"
 # yank_link: "y p"
+# yank_transcript: "y t"
 # paste: "p p"
 # undo: "u"
 # redo: "U"   # single key

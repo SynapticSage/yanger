@@ -122,3 +122,79 @@ async def test_yy_still_yanks_into_the_app_clipboard(app_with_videos, fake_run):
     await pilot.pause()
     assert fake_run.calls == []  # the system clipboard is untouched by yy
     assert [i.video.id for i in app._clipboard.items] == ["vid0"]
+
+
+# ----- yt: the transcript, from the cache --------------------------------------------------
+
+def _cache_text(app, video_id, text):
+    from yanger.core.transcript_fetcher import TranscriptFetcher
+    app._cache.cache_transcript(video_id, TranscriptFetcher.compress_transcript(text), "[]",
+                                "en", False, "SUCCESS")
+
+
+async def test_yt_copies_the_cached_transcript_without_fetching(
+        app_with_videos, monkeypatch, fake_run):
+    app, pilot, videos = app_with_videos
+    monkeypatch.setattr(sc.sys, "platform", "darwin")
+    _only(monkeypatch, "pbcopy")
+    app.current_video = videos[0]
+    _cache_text(app, "vid0", "hello there")
+
+    async def _no_fetch(*a, **k):
+        raise AssertionError("a cached transcript must not be fetched")
+    monkeypatch.setattr(app, "fetch_transcript_for_current_video", _no_fetch)
+    await pilot.press("y", "t")
+    await pilot.pause()
+    assert fake_run.calls == [(["pbcopy"], "hello there")]
+    assert any(n.message == "Copied transcript of Talk \\[0] via pbcopy"
+               for n in app._notifications)
+
+
+async def test_yt_fetches_when_nothing_is_cached_and_says_so_when_that_fails(
+        app_with_videos, monkeypatch, fake_run):
+    app, pilot, videos = app_with_videos
+    monkeypatch.setattr(sc.sys, "platform", "darwin")
+    _only(monkeypatch, "pbcopy")
+    app.current_video = videos[1]
+    fetched = []
+
+    async def _fetch_ok(*a, **k):
+        fetched.append(app.current_video.id)
+        _cache_text(app, "vid1", "fetched text")
+    monkeypatch.setattr(app, "fetch_transcript_for_current_video", _fetch_ok)
+    await pilot.press("y", "t")
+    await pilot.pause()
+    assert fetched == ["vid1"]
+    assert fake_run.calls == [(["pbcopy"], "fetched text")]
+
+    app.current_video = videos[2]
+
+    async def _fetch_blocked(*a, **k):
+        pass  # the real method notifies why (blocked, not available) and caches nothing
+    monkeypatch.setattr(app, "fetch_transcript_for_current_video", _fetch_blocked)
+    await pilot.press("y", "t")
+    await pilot.pause()
+    assert len(fake_run.calls) == 1  # nothing more was copied
+    assert any(n.message == "No transcript copied" for n in app._notifications)
+
+
+async def test_yt_on_marked_copies_the_cached_ones_and_counts_the_rest(
+        app_with_videos, monkeypatch, fake_run):
+    app, pilot, videos = app_with_videos
+    monkeypatch.setattr(sc.sys, "platform", "darwin")
+    _only(monkeypatch, "pbcopy")
+    for v in videos:
+        v.is_marked = True
+    _cache_text(app, "vid0", "zero")
+    _cache_text(app, "vid2", "two")
+
+    async def _no_fetch(*a, **k):
+        raise AssertionError("marked videos are copied from the cache only")
+    monkeypatch.setattr(app, "fetch_transcript_for_current_video", _no_fetch)
+    await pilot.press("y", "t")
+    await pilot.pause()
+    assert fake_run.calls == [(["pbcopy"],
+                               "# Talk [0]\nhttps://www.youtube.com/watch?v=vid0\n\nzero\n\n"
+                               "# Talk [2]\nhttps://www.youtube.com/watch?v=vid2\n\ntwo")]
+    assert any("2 transcripts (1 marked had none cached; g t fetches them)" in n.message
+               for n in app._notifications)

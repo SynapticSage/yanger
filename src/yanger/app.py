@@ -98,6 +98,7 @@ _APP_KEY_ACTIONS = {
     "copy": ("execute_ranger_command", ("y",)),
     "yank_name": ("yank_to_clipboard", ("name",)),
     "yank_link": ("yank_to_clipboard", ("link",)),
+    "yank_transcript": ("yank_transcript", ()),
     "paste": ("execute_ranger_command", ("p",)),
     "delete_videos": ("handle_delete_videos", ()),
     "bulk_edit": ("execute_bulkedit", ()),
@@ -921,9 +922,6 @@ class YouTubeRangerApp(App):
     async def yank_to_clipboard(self, what: str) -> None:
         """yn / yp: copy the title(s) or link(s) of the marked videos, else the current one,
         to the system clipboard, one per line (ranger's yank-name / yank-path)."""
-        import subprocess
-        from .core.system_clipboard import ClipboardUnavailable, copy_text
-
         column = self.miller_view.video_column
         videos = column.get_marked_videos()
         if not videos and 0 <= column.selected_index < len(column.videos):
@@ -935,8 +933,58 @@ class YouTubeRangerApp(App):
             lines = [v.title for v in videos]
         else:
             lines = [f"https://www.youtube.com/watch?v={v.id}" for v in videos]
-        text = "\n".join(lines)
         noun = ("title" if what == "name" else "link") + ("s" if len(lines) > 1 else "")
+        await self._copy_text("\n".join(lines),
+                              lines[0] if len(lines) == 1 else f"{len(lines)} {noun}")
+
+    async def yank_transcript(self) -> None:
+        """y t: copy the cached transcript(s) of the marked videos, else the current one.
+        With nothing marked and nothing cached, it fetches first, as g t does. Marked videos
+        are copied from the cache only, each under its title; the rest are counted, not
+        fetched (g t fetches them, paced)."""
+        from .core.transcript_fetcher import TranscriptFetcher
+
+        def cached(video):
+            row = self._cache.get_transcript(video.id)
+            if row and row["fetch_status"] == "SUCCESS" and row["transcript_text"]:
+                return TranscriptFetcher.decompress_transcript(row["transcript_text"])
+            return None
+
+        column = self.miller_view.video_column
+        marked = column.get_marked_videos()
+        if not marked:
+            video = self.current_video
+            if video is None:
+                self._notify_status("No video to copy", error=True)
+                return
+            text = cached(video)
+            if text is None:
+                # Fetches, or says why it cannot (not available, blocked, error).
+                await self.fetch_transcript_for_current_video()
+                text = cached(video)
+            if text is None:
+                self._notify_status("No transcript copied", error=True)
+                return
+            await self._copy_text(text, f"transcript of {video.title}")
+            return
+
+        found = [(v, t) for v in marked if (t := cached(v)) is not None]
+        missing = len(marked) - len(found)
+        if not found:
+            self._notify_status(f"None of the {len(marked)} marked videos has a cached "
+                                "transcript (g t fetches them)", error=True)
+            return
+        text = "\n\n".join(f"# {v.title}\nhttps://www.youtube.com/watch?v={v.id}\n\n{t}"
+                            for v, t in found)
+        shown = f"{len(found)} transcript{'s' if len(found) > 1 else ''}"
+        if missing:
+            shown += f" ({missing} marked had none cached; g t fetches them)"
+        await self._copy_text(text, shown)
+
+    async def _copy_text(self, text: str, shown: str) -> None:
+        """Copy text to the system clipboard and say what was copied and how."""
+        import subprocess
+        from .core.system_clipboard import ClipboardUnavailable, copy_text
 
         try:
             via = await asyncio.to_thread(copy_text, text)
@@ -949,7 +997,6 @@ class YouTubeRangerApp(App):
             self._notify_status(f"Copy failed: {escape_markup(str(e))}", error=True)
             return
 
-        shown = lines[0] if len(lines) == 1 else f"{len(lines)} {noun}"
         self.notify(escape_markup(f"Copied {shown} via {via}"), timeout=3)
 
     def action_undo(self) -> None:
